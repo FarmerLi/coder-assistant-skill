@@ -119,6 +119,10 @@ python3 -m unittest discover -s <安装目录>/tests -p 'test_*.py' -v
 
 宿主支持列举技能时，确认是否已发现 `coder-assistant`；不支持时报告“宿主发现状态未验证”。文件安装成功与宿主发现分开报告，不自动中断会话或声称自然语言触发已验证。
 
+## 护栏钩子
+
+技能包含护栏引擎 `scripts/agent_guard.py`。安装或更新技能不创建、不修改项目的 `.codex/hooks.json` 与 `.codex/agent-policy.json`；项目按[护栏](references/shared/guardrails.md)自行接入并在宿主中批准钩子。项目钩子按个人全局路径调用引擎时，确认该路径指向本次安装的版本。
+
 ## 维护者发布方式
 
 当前采用手动决定发布版本、GitHub 自动提供归档的方式：
