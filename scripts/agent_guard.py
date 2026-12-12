@@ -1,751 +1,1366 @@
 #!/usr/bin/env python3
-"""coder-assistant 护栏引擎：由宿主钩子调用，按项目策略拦截放错位置的写入和本机重任务。
+"""coder-assistant 护栏引擎：由宿主钩子调用，按项目策略拦截写入落点、本机重任务和危险 Git 命令，
+并在收尾时对本会话的改动运行检查。字段说明见 references/shared/guardrails.md。
 
-子命令（钩子子命令从标准输入读取宿主钩子的 JSON）：
-  session-start        输出会话卡并记录工作区基线
-  pre-tool             检查写入落点与 Bash 命令；拒绝时退出码 2，原因写入 stderr
-  stop                 工作区有新变化时运行收尾检查；失败时输出 {"decision": "block", ...}
-  heavy -- CMD [ARG]   以本机全局锁串行运行重任务，排队时输出等待状态
-  check-policy [ROOT]  校验策略文件并打印摘要（维护用）
+用法：
+  python3 agent_guard.py session-start       钩子：输出会话环境，记录收尾检查基线
+  python3 agent_guard.py pre-tool            钩子：检查写入目标与 Bash 命令，违规时拒绝
+  python3 agent_guard.py stop                钩子：工作区有新变化时运行收尾检查，失败时阻断
+  python3 agent_guard.py heavy -- <命令...>   非钩子：用本机全局锁串行运行重任务
 
-策略文件为仓库根目录的 `.codex/agent-policy.json`；没有策略文件时一律放行。
-钩子子命令遇到内部异常或无效策略时放行（退出码 0），错误写入 stderr。
-仅使用 Python 标准库，兼容 Python 3.9 及以上版本。字段说明见 references/shared/guardrails.md。
+钩子子命令从标准输入读取一个 JSON 对象（Codex 与 Claude Code 的钩子载荷），只在需要时向 stdout
+输出一行 JSON，退出码始终为 0：
+  - pre-tool 拒绝：{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+    "permissionDecisionReason": "..."}}；放行时不输出。
+  - stop 阻断：{"decision": "block", "reason": "..."}；放行时不输出。
+  - session-start：{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "..."}}。
+
+策略文件是会话 cwd 所在 Git 仓库根目录下的 `.codex/agent-policy.json`；文件不存在时所有事件都不输出、
+全部放行。路径规则一律使用相对该根目录的 POSIX 路径，根目录以外的写入不受约束。
+
+内部异常放行约定：钩子遇到任何内部异常（stdin 不是合法 JSON、策略文件损坏、Git 不可用等）一律放行——
+不输出 stdout、退出码 0，错误以 `[agent-guard]` 前缀写入 stderr。单个策略字段类型不符或正则无法编译时
+只忽略该项并告警，其余规则照常生效。heavy 拿不到锁目录等内部错误时告警后不加锁直接运行命令。
+
+仅使用 Python 标准库，兼容 Python 3.9 及以上版本。
 """
-
-from __future__ import annotations
 
 import fcntl
 import fnmatch
+import functools
 import hashlib
 import json
 import os
 import re
+import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
-from pathlib import Path
 
-POLICY_PATH = Path(".codex") / "agent-policy.json"
-DEFAULT_DOC_EXTENSIONS = (".md", ".mdx")
-CARD_MAX_LINES = 60
-OUTPUT_TAIL_LINES = 40
-MAX_STOP_BLOCKS_PER_TURN = 2
-WRITE_TOOLS = {"apply_patch", "Edit", "Write", "MultiEdit", "NotebookEdit"}
-SHELL_TOOLS = {"Bash", "exec_command", "shell"}
+POLICY_FILE = os.path.join(".codex", "agent-policy.json")
+CHECK_TIMEOUT = 120
+OUTPUT_HEAD_LINES = 40
+OUTPUT_LINE_CHARS = 1000
+MAX_STOP_BLOCKS = 3
+CARD_MAX_CHARS = 8000
+GIT_TIMEOUT = 60
+MAX_SHELL_DEPTH = 4
+HEAVY_POLL_SECONDS = 1.0
+FINAL_REMINDER = "编码任务用 `$coder-assistant`，按 S/M/L 分级。"
 
-CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
-PATCH_HEADER = re.compile(r"^\*\*\* (Add File|Update File|Delete File|Move to): (.+?)\s*$")
+SHELLS = {"bash", "sh", "zsh", "dash"}
+# 命令段开头的 shell 保留字只是语法，不是要执行的命令
+SHELL_RESERVED = {"!", "{", "if", "then", "else", "elif", "do", "while", "until", "time"}
+# CJK 扩展 A、基本区、兼容表意文字及补充平面的表意文字
+CJK = re.compile("[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff]")
+PATCH_HEADER = re.compile(r"^\s*\*\*\* (Add File|Update File|Delete File|Move to): (.*?)\s*$")
 PATCH_OPS = {"Add File": "add", "Update File": "update", "Delete File": "delete", "Move to": "move"}
-SEPARATORS = re.compile(r"&&|\|\||\$\(|[;|\n()`]")
-LEADING_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*\s+")
-LEADING_WRAPPER = re.compile(r"^(?:sudo|time|nohup|env|command|exec|nice)\s+")
-SHELL_INLINE = re.compile(r"^(?:ba|z)?sh\s+-l?c\s+(.+)$", re.S)
-HEAVY_WRAPPER = re.compile(r"agent_guard\.py[\"']?\s+heavy\b")
+HEREDOC = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([A-Za-z_][A-Za-z0-9_.-]*))")
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+SHELL_META = re.compile(r"[\s|&;<>()$`\\\"'*?\[\]#~{}!=]")
 
-POLICY_TYPES = {
-    "version": int,
-    "session_card": list,
-    "paths": dict,
-    "lock_top_level": bool,
-    "top_level_allow": list,
-    "forbidden_dir_names": list,
-    "forbidden_dir_scope": list,
-    "forbidden_dir_hint": str,
-    "new_doc": dict,
-    "require_cjk_names": dict,
-    "new_dir_requires_index": list,
-    "area_gates": list,
-    "heavy": dict,
-    "deny_commands": list,
-    "stop_checks": list,
-}
+# git 全局选项中带独立参数的选项；其余以 - 开头的全局选项不带参数或用 = 连接参数
+GIT_GLOBAL_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
+                         "--config-env", "--attr-source"}
+COMMIT_SHORT_WITH_VALUE = set("mFCct")
+COMMIT_SHORT_OPTIONAL_VALUE = set("uS")
+COMMIT_LONG_WITH_VALUE = {"--message", "--file", "--reuse-message", "--reedit-message", "--fixup",
+                          "--squash", "--author", "--date", "--template", "--cleanup", "--trailer",
+                          "--pathspec-from-file"}
+PUSH_SHORT_WITH_VALUE = set("o")
+PUSH_LONG_WITH_VALUE = {"--repo", "--receive-pack", "--exec", "--push-option", "--recurse-submodules"}
+
+WRITE_FOOTER = ("按上述提示调整后重新提交；不要改用其他工具、命令或拆分改动来绕过护栏。"
+                "确属规则误判时停下向用户说明，由用户决定是否调整项目策略。")
+COMMAND_FOOTER = ("按上述提示修改后重新提交；不要换写法、包装、拆分命令或改用其他工具来绕过护栏。"
+                  "确属规则误判时停下向用户说明，由用户决定是否调整项目策略。")
 
 
-class PolicyError(ValueError):
-    """策略文件不可用。"""
+class GuardError(Exception):
+    """可预期的内部错误：钩子放行并在 stderr 说明。"""
 
 
-# ---------- 基础工具 ----------
+# ---------- 输出 ----------
 
 
-def guard_home() -> Path:
-    """状态与锁目录；同一用户的所有会话共享，便于串行重任务。"""
-    custom = os.environ.get("AGENT_GUARD_HOME")
-    base = Path(custom) if custom else Path(os.environ.get("TMPDIR") or "/tmp") / "agent-guard"
-    base.mkdir(parents=True, exist_ok=True)
-    return base
-
-
-def git(args, cwd, binary=False, timeout=15):
-    options = {} if binary else {"encoding": "utf-8", "errors": "replace"}
+def warn(message):
+    data = ("[agent-guard] " + message + "\n").encode("utf-8", "replace")
     try:
-        proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, timeout=timeout, **options)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return proc.stdout if proc.returncode == 0 else None
+        stream = getattr(sys.stderr, "buffer", None)
+        if stream is None:
+            sys.stderr.write(data.decode("utf-8"))
+        else:
+            stream.write(data)
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass  # stderr 不可写时静默，保证钩子仍按约定放行
 
 
-def existing_dir(path: Path):
-    probe = path
-    while not probe.exists():
-        if probe.parent == probe:
-            return None
-        probe = probe.parent
-    return probe if probe.is_dir() else probe.parent
+def emit(obj):
+    """向 stdout 写一行 JSON；路径中的非法字节替换掉，保证宿主能解析。"""
+    data = json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
+    stream = getattr(sys.stdout, "buffer", None)
+    if stream is None:
+        sys.stdout.write(data.decode("utf-8"))
+    else:
+        stream.write(data)
+    sys.stdout.flush()
 
 
-def repo_root(path: Path):
-    """返回包含该路径的最近 Git 仓库根；嵌套的独立仓库按自身策略处理。"""
-    base = existing_dir(path)
-    if base is None:
-        return None
-    out = git(["rev-parse", "--show-toplevel"], base)
-    return Path(out.strip()).resolve() if out and out.strip() else None
+def clip(text, limit=OUTPUT_LINE_CHARS):
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def main_checkout(root: Path):
-    out = git(["rev-parse", "--git-common-dir"], root)
-    if not out or not out.strip():
-        return None
-    common = Path(out.strip())
-    common = common if common.is_absolute() else (root / common)
-    common = common.resolve()
-    return common.parent if common.name == ".git" else None
+def quote_list(items):
+    return "、".join(f"`{item}`" for item in items)
 
 
-def relative(path: Path, root: Path):
+# ---------- Git 与路径 ----------
+
+
+def run_git(args, cwd):
     try:
-        return path.resolve().relative_to(root).as_posix()
-    except ValueError:
+        proc = subprocess.run(["git", *args], cwd=cwd, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=GIT_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise GuardError(f"git {' '.join(args)} 超过 {GIT_TIMEOUT} 秒未完成") from exc
+    except OSError as exc:
+        raise GuardError(f"无法运行 git（{exc}）") from exc
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def git_text(args, cwd):
+    code, out, _ = run_git(args, cwd)
+    text = out.decode("utf-8", "surrogateescape").strip()
+    return text if code == 0 and text else None
+
+
+def payload_cwd(payload):
+    cwd = payload.get("cwd")
+    if not isinstance(cwd, str) or not cwd.strip():
+        cwd = os.getcwd()
+    return os.path.abspath(cwd)
+
+
+def find_git_root(cwd):
+    """返回 cwd 所在 Git 仓库根目录（已解析符号链接）；不在仓库中返回 None。"""
+    if not os.path.isdir(cwd):
+        raise GuardError(f"会话目录不存在：{cwd}")
+    top = git_text(["rev-parse", "--show-toplevel"], cwd)
+    return os.path.realpath(top) if top else None
+
+
+def resolve_target(raw, cwd, root):
+    """把写入路径规范化为 (绝对路径, 相对 git 根的 POSIX 路径)；不在根目录下返回 None。"""
+    path = os.path.normpath(raw if os.path.isabs(raw) else os.path.join(cwd, raw))
+    head, tail = os.path.split(path)
+    if not tail or tail in (".", ".."):
         return None
+    full = os.path.join(os.path.realpath(head), tail)
+    prefix = root.rstrip("/") + "/"
+    if not full.startswith(prefix):
+        return None
+    return full, full[len(prefix):]
 
 
-def to_abs(raw, cwd: Path) -> Path:
-    path = Path(os.path.expanduser(str(raw).strip()))
-    if not path.is_absolute():
-        path = cwd / path
-    return Path(os.path.normpath(str(path)))
+def clean_rel(value):
+    value = value.strip()
+    while value.startswith("./"):
+        value = value[2:]
+    return value
 
 
-def glob_regex(pattern: str):
-    """`**/` 匹配零或多级目录，`*` 不跨目录。"""
-    out, i = [], 0
+def dir_prefix(value):
+    value = clean_rel(value)
+    if value in ("", "."):
+        return ""
+    return value if value.endswith("/") else value + "/"
+
+
+@functools.lru_cache(maxsize=256)
+def glob_regex(pattern):
+    """`**/` 匹配零或多级目录，`**` 匹配任意字符，`*`、`?` 不跨 `/`。"""
+    parts, i = [], 0
     while i < len(pattern):
         if pattern.startswith("**/", i):
-            out.append("(?:.*/)?")
+            parts.append("(?:.*/)?")
             i += 3
         elif pattern.startswith("**", i):
-            out.append(".*")
+            parts.append(".*")
             i += 2
         elif pattern[i] == "*":
-            out.append("[^/]*")
+            parts.append("[^/]*")
             i += 1
         elif pattern[i] == "?":
-            out.append("[^/]")
+            parts.append("[^/]")
             i += 1
         else:
-            out.append(re.escape(pattern[i]))
+            parts.append(re.escape(pattern[i]))
             i += 1
-    return re.compile("^" + "".join(out) + "$")
+    return re.compile("".join(parts), re.S)
 
 
-def glob_match(pattern: str, rel: str) -> bool:
-    return bool(glob_regex(pattern).match(rel))
-
-
-def shorten(text: str, limit: int = 100) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+def glob_match(pattern, rel):
+    return glob_regex(pattern).fullmatch(rel) is not None
 
 
 # ---------- 策略 ----------
 
-_POLICY_CACHE = {}
+
+def _string(item):
+    return item if isinstance(item, str) else None
 
 
-def load_policy(root: Path):
-    """读取并校验策略；文件不存在返回 None，无效时抛出 PolicyError。"""
-    if root in _POLICY_CACHE:
-        return _POLICY_CACHE[root]
-    file = root / POLICY_PATH
-    if not file.is_file():
-        _POLICY_CACHE[root] = None
+def _rel_string(item):
+    return clean_rel(item) if isinstance(item, str) else None
+
+
+def _argv(item):
+    if isinstance(item, list) and item and all(isinstance(arg, str) for arg in item):
+        return list(item)
+    return None
+
+
+def _area_gate(item):
+    if isinstance(item, dict) and isinstance(item.get("prefix"), str) and isinstance(item.get("card"), str):
+        return {"prefix": clean_rel(item["prefix"]), "card": clean_rel(item["card"])}
+    return None
+
+
+def _index_rule(item):
+    if isinstance(item, dict) and isinstance(item.get("under"), str) and isinstance(item.get("index"), str):
+        return {"under": dir_prefix(item["under"]), "index": clean_rel(item["index"])}
+    return None
+
+
+def _cjk_rule(item):
+    if not isinstance(item, dict) or not isinstance(item.get("under"), str):
         return None
-    try:
-        data = json.loads(file.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise PolicyError(f"{file}：无法解析（{exc}）") from exc
-    validate_policy(data, file)
-    _POLICY_CACHE[root] = data
-    return data
+    excepts = item.get("except", [])
+    if not isinstance(excepts, list) or not all(isinstance(value, str) for value in excepts):
+        return None
+    return {"under": dir_prefix(item["under"]), "except": list(excepts)}
 
 
-def validate_policy(data, file):
-    if not isinstance(data, dict):
-        raise PolicyError(f"{file}：顶层必须是 JSON 对象")
-    for key, expected in POLICY_TYPES.items():
-        if key in data and not isinstance(data[key], expected):
-            raise PolicyError(f"{file}：`{key}` 应为 {expected.__name__}")
-    patterns = [rule.get("pattern") for rule in data.get("deny_commands", []) if isinstance(rule, dict)]
-    if len(patterns) != len(data.get("deny_commands", [])):
-        raise PolicyError(f"{file}：deny_commands 每项必须是含 pattern 的对象")
-    patterns += list((data.get("heavy") or {}).get("patterns", []))
-    for pattern in patterns:
+def _list_field(shape, convert):
+    """数组字段：整体类型不符时忽略该键，单项不合格时只跳过该项。"""
+
+    def validate(key, value, problems):
+        if not isinstance(value, list):
+            problems.append(f"`{key}` 应为{shape}数组，已忽略")
+            return None
+        result = []
+        for number, item in enumerate(value, 1):
+            converted = convert(item)
+            if converted is None:
+                problems.append(f"`{key}` 第 {number} 项应为{shape}，已跳过")
+            else:
+                result.append(converted)
+        return result
+
+    return validate
+
+
+def _text_field(key, value, problems):
+    if isinstance(value, str):
+        return value
+    problems.append(f"`{key}` 应为字符串，已忽略")
+    return None
+
+
+def _version_field(key, value, problems):
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    problems.append(f"`{key}` 应为整数，已忽略")
+    return None
+
+
+def _patterns_field(key, value, problems):
+    if not isinstance(value, list):
+        problems.append(f"`{key}` 应为正则字符串数组，已忽略")
+        return None
+    result = []
+    for number, item in enumerate(value, 1):
+        if not isinstance(item, str):
+            problems.append(f"`{key}` 第 {number} 项应为正则字符串，已跳过")
+            continue
         try:
-            re.compile(pattern)
-        except (re.error, TypeError) as exc:
-            raise PolicyError(f"{file}：正则无效 {pattern!r}（{exc}）") from exc
-    for check in data.get("stop_checks", []):
-        if not isinstance(check, dict) or not isinstance(check.get("argv"), list) or not check["argv"]:
-            raise PolicyError(f"{file}：stop_checks 每项需要非空 argv 数组")
-    for gate in data.get("area_gates", []):
-        if not isinstance(gate, dict) or not gate.get("prefix") or not gate.get("card"):
-            raise PolicyError(f"{file}：area_gates 每项需要 prefix 与 card")
-        if gate.get("mode", "deny_once") not in ("deny_once", "context"):
-            raise PolicyError(f"{file}：area_gates.mode 只能是 deny_once 或 context")
-    for entry in data.get("new_dir_requires_index", []):
-        if not isinstance(entry, dict) or not entry.get("parent") or not entry.get("index"):
-            raise PolicyError(f"{file}：new_dir_requires_index 每项需要 parent 与 index")
+            result.append((item, re.compile(item)))
+        except re.error as exc:
+            problems.append(f"`{key}` 第 {number} 项正则无法编译（{exc}），已跳过")
+    return result
 
 
-def unknown_keys(data):
-    return sorted(key for key in data if key not in POLICY_TYPES and not key.startswith(("_", "$")))
+FIELD_VALIDATORS = {
+    "version": _version_field,
+    "session_notes": _list_field("字符串", _string),
+    "forbidden_dir_names": _list_field("字符串", _string),
+    "new_doc_allow": _list_field("glob 字符串", _rel_string),
+    "doc_placement_hint": _text_field,
+    "area_gates": _list_field("含字符串 prefix、card 的对象", _area_gate),
+    "new_dir_requires_index": _list_field("含字符串 under、index 的对象", _index_rule),
+    "require_cjk_name": _list_field("含字符串 under 和可选字符串数组 except 的对象", _cjk_rule),
+    "heavy_patterns": _patterns_field,
+    "heavy_wrapper": _text_field,
+    "stop_checks": _list_field("非空字符串数组（argv）", _argv),
+}
 
 
-def policy_or_none(root: Path):
-    """钩子路径：策略无效时放行并告警，不阻断工作。"""
+def validate_policy(data):
+    """返回 (生效策略, 问题列表)；未知键和类型不符的键或单项被忽略。"""
+    policy, problems = {}, []
+    for key, value in data.items():
+        if key.startswith(("_", "$")):
+            continue
+        validator = FIELD_VALIDATORS.get(key)
+        if validator is None:
+            problems.append(f"未知字段 `{key}`，已忽略")
+            continue
+        result = validator(key, value, problems)
+        if result is not None:
+            policy[key] = result
+    return policy, problems
+
+
+def load_policy(root):
+    """读取策略；文件不存在返回 (None, [])，无法解析时抛出 GuardError。"""
+    path = os.path.join(root, POLICY_FILE)
+    if not os.path.lexists(path):
+        return None, []
     try:
-        return load_policy(root)
-    except PolicyError as exc:
-        print(f"[agent-guard] 策略无效，已放行：{exc}", file=sys.stderr)
-        return None
+        with open(path, "rb") as handle:
+            data = json.loads(handle.read())
+    except (OSError, ValueError) as exc:
+        raise GuardError(f"策略文件 {path} 无法读取或不是合法 JSON（{exc}）") from exc
+    if not isinstance(data, dict):
+        raise GuardError(f"策略文件 {path} 的顶层不是 JSON 对象")
+    policy, problems = validate_policy(data)
+    for problem in problems:
+        warn("策略问题：" + problem)
+    return policy, problems
 
 
 # ---------- 会话状态 ----------
 
 
-@contextmanager
-def session_state(session_id: str):
-    digest = hashlib.sha256((session_id or "no-session").encode("utf-8")).hexdigest()[:16]
-    folder = guard_home() / "sessions" / digest
-    folder.mkdir(parents=True, exist_ok=True)
-    handle = open(folder / ".lock", "a+")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        file = folder / "state.json"
+def safe_session_id(value):
+    text = value if isinstance(value, str) else ("" if value is None else str(value))
+    text = re.sub(r"[^A-Za-z0-9._-]", "", text)[:128]
+    return text if text.strip(".") else "no-session"
+
+
+class SessionState:
+    """`$TMPDIR/agent-guard/<session_id>/state.json`，按 git 根分别保存，fcntl 加锁读写。"""
+
+    def __init__(self, session_id):
+        base = os.environ.get("TMPDIR") or "/tmp"
+        self.directory = os.path.join(base, "agent-guard", safe_session_id(session_id))
+
+    @contextmanager
+    def locked(self):
+        os.makedirs(self.directory, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(self.directory, "state.lock"), os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            data = json.loads(file.read_text(encoding="utf-8"))
-            data = data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            data = {}
-        yield data
-        temp = file.with_suffix(".tmp")
-        temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        temp.replace(file)
-    finally:
-        fcntl.flock(handle, fcntl.LOCK_UN)
-        handle.close()
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            path = os.path.join(self.directory, "state.json")
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except (OSError, ValueError):
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            yield data
+            temp = path + ".tmp"
+            with open(temp, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, ensure_ascii=False)
+            os.replace(temp, path)
+        finally:
+            os.close(fd)
+
+
+def root_state(data, root):
+    roots = data.get("roots")
+    if not isinstance(roots, dict):
+        roots = data["roots"] = {}
+    entry = roots.get(root)
+    if not isinstance(entry, dict):
+        entry = roots[root] = {}
+    return entry
 
 
 # ---------- 写入检查 ----------
 
 
-def parse_patch(text: str):
-    """解析 apply_patch 文本，返回 (操作, 路径, 新增行文本) 列表；操作为 add/update/delete/move。"""
-    ops = []
+def parse_patch(text):
+    """解析 apply_patch 文本，返回 [(操作, 原始路径, [新增行...])]；操作为 add/update/delete/move。"""
+    entries, current = [], None
     for line in text.splitlines():
         match = PATCH_HEADER.match(line)
         if match:
-            ops.append([PATCH_OPS[match.group(1)], match.group(2).strip(), []])
-        elif ops and line.startswith("+"):
-            ops[-1][2].append(line[1:])
-    return [(op, path, "\n".join(added)) for op, path, added in ops]
+            path = match.group(2).strip()
+            current = [PATCH_OPS[match.group(1)], path, []] if path else None
+            if current is not None:
+                entries.append(current)
+            continue
+        if line.strip() in ("*** Begin Patch", "*** End Patch"):
+            current = None
+            continue
+        if current is not None and line.startswith("+"):
+            current[2].append(line[1:])
+    return [tuple(entry) for entry in entries]
 
 
-def collect_writes(tool: str, tool_input: dict, cwd: Path):
+def patch_text(tool_input):
+    if isinstance(tool_input, str):
+        return tool_input
+    if isinstance(tool_input, dict):
+        for key in ("command", "input", "patch"):
+            value = tool_input.get(key)
+            if isinstance(value, list):
+                value = "\n".join(str(part) for part in value)
+            if isinstance(value, str) and value:
+                return value
+    return ""
+
+
+def shell_command(tool_input):
+    value = tool_input.get("command") if isinstance(tool_input, dict) else tool_input
+    if isinstance(value, list):
+        return " ".join(shlex.quote(str(part)) for part in value)
+    return value if isinstance(value, str) else ""
+
+
+def collect_write_entries(tool, tool_input, command):
     if tool == "apply_patch":
-        text = tool_input.get("command") or tool_input.get("patch") or tool_input.get("input") or ""
-        if isinstance(text, list):
-            text = "\n".join(str(part) for part in text)
-        return [(op, to_abs(path, cwd), added) for op, path, added in parse_patch(str(text))]
-    path = tool_input.get("file_path") or tool_input.get("notebook_path")
-    if not path:
-        return []
-    target = to_abs(path, cwd)
-    if tool == "Write":
-        return [("update" if target.exists() else "add", target, str(tool_input.get("content") or ""))]
-    if tool == "MultiEdit":
-        edits = tool_input.get("edits") or []
-        added = "\n".join(str(edit.get("new_string", "")) for edit in edits if isinstance(edit, dict))
-    else:
-        added = str(tool_input.get("new_string") or "")
-    return [("update", target, added)]
+        return parse_patch(patch_text(tool_input))
+    if tool == "Bash":
+        return parse_patch(command) if "*** Begin Patch" in command else []
+    key = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path",
+           "NotebookEdit": "notebook_path"}.get(tool)
+    if key and isinstance(tool_input, dict):
+        path = tool_input.get(key)
+        if isinstance(path, str) and path.strip():
+            return [("write", path.strip(), [])]
+    return []
 
 
-def placement_problems(root: Path, rel: str, policy: dict, added_by_rel: dict):
-    """只检查新增文件（含移动目标）的落点。"""
+def read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return ""
+
+
+def new_file_problems(policy, root, rel, added):
     problems = []
     parts = rel.split("/")
     dirs, name = parts[:-1], parts[-1]
 
-    if policy.get("lock_top_level") and dirs:
-        top = dirs[0]
-        if top not in policy.get("top_level_allow", []) and not (root / top).exists():
-            problems.append(f"`{rel}`：禁止新建顶层目录 `{top}/`；放入已有目录，确需新增时先由用户确认并更新项目规则。")
+    forbidden = policy.get("forbidden_dir_names")
+    if forbidden:
+        hit = next((part for part in dirs if part in forbidden), None)
+        if hit is not None:
+            problems.append(
+                f"新文件 `{rel}` 位于名为 `{hit}` 的目录中；项目禁止把文件放进 {quote_list(forbidden)} "
+                "这类泛化目录（forbidden_dir_names）。按职责放到所属模块的具体目录。")
 
-    forbidden = set(policy.get("forbidden_dir_names", []))
-    scopes = policy.get("forbidden_dir_scope") or [""]
-    if forbidden and any(rel.startswith(scope) for scope in scopes):
-        for index, part in enumerate(dirs):
-            if part in forbidden and not root.joinpath(*dirs[: index + 1]).exists():
-                created = "/".join(dirs[: index + 1])
-                hint = policy.get("forbidden_dir_hint", "")
-                problems.append(f"`{rel}`：禁止新建 `{created}/`，`{part}` 是项目禁止的目录名。{hint}".rstrip())
-                break
+    allow = policy.get("new_doc_allow")
+    if allow is not None and name.lower().endswith(".md") and not any(glob_match(g, rel) for g in allow):
+        hint = policy.get("doc_placement_hint") or "优先补充已有文档，或放到允许的位置。"
+        allowed = quote_list(allow) if allow else "无"
+        problems.append(f"新文档 `{rel}` 不在允许新建文档的位置（new_doc_allow：{allowed}）。{hint}")
 
-    for entry in policy.get("new_dir_requires_index", []):
-        parent = entry["parent"].rstrip("/") + "/"
-        if not rel.startswith(parent):
+    for rule in policy.get("new_dir_requires_index", []):
+        under, index = rule["under"], rule["index"]
+        if not rel.startswith(under):
             continue
-        rest = rel[len(parent):].split("/")
-        if len(rest) < 2 or (root / parent / rest[0]).exists():
+        rest = rel[len(under):].split("/")
+        if len(rest) < 2 or os.path.exists(os.path.join(root, under + rest[0])):
             continue
-        index_rel = entry["index"]
-        try:
-            text = (root / index_rel).read_text(encoding="utf-8")
-        except OSError:
-            text = ""
-        text += "\n" + added_by_rel.get(index_rel, "")
+        text = read_text(os.path.join(root, index)) + "\n" + "\n".join(added.get(index, []))
         if rest[0] not in text:
             problems.append(
-                f"`{rel}`：新主题目录 `{parent}{rest[0]}/` 未在 `{index_rel}` 登记；"
-                "先在索引登记主题再建目录，或把内容并入已有主题。"
-            )
+                f"新目录 `{under}{rest[0]}/` 没有在索引 `{index}` 中登记（new_dir_requires_index）。"
+                f"先在 `{index}` 登记 `{rest[0]}`（可放在同一补丁中），或把文件放进已有目录。")
 
-    doc = policy.get("new_doc")
-    if isinstance(doc, dict):
-        extensions = tuple(ext.lower() for ext in doc.get("extensions") or DEFAULT_DOC_EXTENSIONS)
-        if name.lower().endswith(extensions) and not any(glob_match(pattern, rel) for pattern in doc.get("allow", [])):
-            problems.append(f"`{rel}`：新文档不在项目约定的落点内。{doc.get('hint', '')}".rstrip())
-
-    cjk = policy.get("require_cjk_names")
-    if isinstance(cjk, dict) and any(rel.startswith(prefix) for prefix in cjk.get("under", [])):
-        exempt = any(fnmatch.fnmatchcase(name, pattern) for pattern in cjk.get("except", []))
-        if not exempt and not CJK.search(name):
-            allowed = "、".join(cjk.get("except", [])) or "无"
-            problems.append(f"`{rel}`：新文件名须包含中文（例外：{allowed}）。")
+    for rule in policy.get("require_cjk_name", []):
+        under, excepts = rule["under"], rule["except"]
+        if not rel.startswith(under) or CJK.search(name):
+            continue
+        if any(fnmatch.fnmatchcase(name, pattern) for pattern in excepts):
+            continue
+        exempt = quote_list(excepts) if excepts else "无"
+        problems.append(
+            f"新文件 `{rel}` 位于 `{under}` 下，文件名须包含中文（require_cjk_name，例外：{exempt}）。"
+            "改用中文文件名。")
     return problems
 
 
-def read_card(path: Path, max_lines: int) -> str:
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return f"（区域卡 {path} 不可读）"
-    if len(lines) > max_lines:
-        lines = lines[:max_lines] + [f"……（共 {len(lines)} 行，其余见原文件）"]
-    return "\n".join(lines)
+def read_card(root, gate):
+    with open(os.path.join(root, gate["card"]), "r", encoding="utf-8", errors="replace") as handle:
+        text = handle.read().strip("\n")
+    if len(text) > CARD_MAX_CHARS:
+        text = text[:CARD_MAX_CHARS] + f"\n……（超过 {CARD_MAX_CHARS} 字符已截断，完整内容见 `{gate['card']}`）"
+    return text
 
 
-def gate_cards(root: Path, rels, policy: dict, session_id: str):
-    """返回本会话首次进入的区域卡：(拒绝一次的卡, 仅附加上下文的卡)。"""
+def gate_notice(policy, root, rels, state):
+    """本会话首次写入闸门前缀时返回提示（同时记为已提示）；规则文件缺失时只告警。"""
     gates = [gate for gate in policy.get("area_gates", []) if any(rel.startswith(gate["prefix"]) for rel in rels)]
-    if not gates or not session_id:
-        return [], []
-    deny, context = [], []
-    with session_state(session_id) as state:
-        shown = state.setdefault("gates", [])
+    if not gates:
+        return None
+    cards = []
+    with state.locked() as data:
+        entry = root_state(data, root)
+        shown = entry.get("gates_shown")
+        if not isinstance(shown, list):
+            shown = entry["gates_shown"] = []
         for gate in gates:
-            key = f"{root}::{gate['prefix']}"
-            if key in shown:
+            if gate["prefix"] in shown:
                 continue
-            shown.append(key)
-            card = read_card(root / gate["card"], int(gate.get("max_lines", CARD_MAX_LINES)))
-            text = (
-                f"本会话首次修改 `{gate['prefix']}`，先对照下列区域规则核对放置、依赖方向与检查命令"
-                f"（来源 `{gate['card']}`，每会话每区域只提示一次）：\n{card}"
-            )
-            (context if gate.get("mode") == "context" else deny).append(text)
-    return deny, context
+            try:
+                text = read_card(root, gate)
+            except OSError as exc:
+                warn(f"区域闸门 `{gate['prefix']}` 的规则文件 `{gate['card']}` 无法读取（{exc.strerror or exc}），本次不拦截。")
+                continue
+            shown.append(gate["prefix"])
+            cards.append((gate, text))
+    if not cards:
+        return None
+    head = "本会话首次修改 {}，先阅读下列区域规则，符合后重新提交同一改动：".format(
+        "、".join(f"`{gate['prefix']}`" for gate, _ in cards))
+    if len(cards) == 1:
+        return head + "\n" + cards[0][1]
+    return head + "".join(f"\n\n【{gate['card']}】\n{text}" for gate, text in cards)
+
+
+def write_checks(policy, root, cwd, entries, state):
+    """返回 (新文件问题列表, 区域闸门提示或 None)。"""
+    targets, added = [], {}
+    for op, raw, lines in entries:
+        resolved = resolve_target(raw, cwd, root)
+        if resolved is None:
+            continue
+        full, rel = resolved
+        is_new = op == "move" or (op in ("add", "write") and not os.path.lexists(full))
+        targets.append((rel, is_new))
+        added.setdefault(rel, []).extend(lines)
+    problems = []
+    for rel, is_new in targets:
+        if not is_new:
+            continue
+        for problem in new_file_problems(policy, root, rel, added):
+            if problem not in problems:
+                problems.append(problem)
+    return problems, gate_notice(policy, root, [rel for rel, _ in targets], state)
 
 
 # ---------- 命令检查 ----------
 
 
-def command_segments(command: str):
-    """按 shell 分隔符切成命令段，去掉前置变量赋值和常见包装，展开 `sh -c`。"""
-    queue, result = [command], []
-    while queue and len(result) < 500:
-        text = queue.pop(0)
-        for part in SEPARATORS.split(text):
-            segment = part.strip().lstrip("{").strip()
-            while True:
-                match = LEADING_ASSIGN.match(segment) or LEADING_WRAPPER.match(segment)
-                if not match:
-                    break
-                segment = segment[match.end():]
-            inline = SHELL_INLINE.match(segment)
-            if inline:
-                inner = inline.group(1).strip()
-                if inner[:1] in ("'", '"'):
-                    inner = inner[1:]
-                    if inner.endswith(("'", '"')):
-                        inner = inner[:-1]
-                queue.append(inner)
+def read_heredoc(text, i, delimiter, strip_tabs):
+    start, n = i, len(text)
+    while i < n:
+        newline = text.find("\n", i)
+        end = n if newline < 0 else newline
+        line = text[i:end]
+        if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+            return text[start:i], (n if newline < 0 else newline + 1)
+        i = end + 1
+    return text[start:], n
+
+
+def split_segments(command):
+    """带引号感知地按 ; && || | & 换行（以及子 shell、命令替换边界）切分命令。
+
+    返回 [(段文本, [heredoc 正文...])]；heredoc 正文是数据，不切成命令段。
+    """
+    segments, pending = [], []
+    current = {"text": [], "heredocs": []}
+    quote = None
+    i, n = 0, len(command)
+
+    def close():
+        nonlocal current
+        segments.append(current)
+        current = {"text": [], "heredocs": []}
+
+    def last_char():
+        return current["text"][-1][-1:] if current["text"] else ""
+
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            current["text"].append(ch)
+            quote = None if ch == "'" else quote
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                current["text"].append(command[i:i + 2])
+                i += 2
                 continue
-            if segment:
-                result.append(segment)
+            current["text"].append(ch)
+            quote = None if ch == '"' else quote
+            i += 1
+            continue
+        if ch == "\\":
+            if command.startswith("\\\n", i):
+                i += 2
+                continue
+            current["text"].append(command[i:i + 2])
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            current["text"].append(ch)
+            i += 1
+            continue
+        if ch == "#" and (not current["text"] or last_char().isspace()):
+            newline = command.find("\n", i)
+            i = n if newline < 0 else newline
+            continue
+        if ch == "\n":
+            close()
+            i += 1
+            for delimiter, strip_tabs, owner in pending:
+                body, i = read_heredoc(command, i, delimiter, strip_tabs)
+                owner["heredocs"].append(body)
+            pending = []
+            continue
+        if ch == ";":
+            close()
+            i += 1
+            continue
+        if ch == "&":
+            if command.startswith("&&", i):
+                close()
+                i += 2
+            elif command.startswith("&>", i) or last_char() in ("<", ">"):
+                current["text"].append(ch)
+                i += 1
+            else:
+                close()
+                i += 1
+            continue
+        if ch == "|":
+            if command.startswith("||", i) or command.startswith("|&", i):
+                close()
+                i += 2
+            elif last_char() == ">":
+                current["text"].append(ch)
+                i += 1
+            else:
+                close()
+                i += 1
+            continue
+        if ch in "()`":
+            close()
+            i += 1
+            continue
+        if command.startswith("<<<", i):  # here-string 不是 heredoc
+            current["text"].append("<<<")
+            i += 3
+            continue
+        if ch == "<":
+            match = HEREDOC.match(command, i)
+            if match:
+                delimiter = match.group(2) or match.group(3) or match.group(4)
+                pending.append((delimiter, bool(match.group(1)), current))
+                current["text"].append(match.group(0))
+                i = match.end()
+                continue
+        current["text"].append(ch)
+        i += 1
+    close()
+    result = []
+    for segment in segments:
+        text = "".join(segment["text"]).strip()
+        if text or segment["heredocs"]:
+            result.append((text, segment["heredocs"]))
     return result
 
 
-def command_problems(command: str, policy: dict):
-    segments = command_segments(command)
+def scan_word(text, i):
+    """返回从 i 开始的一个 shell 单词（引号感知）的结束位置。"""
+    n, quote = len(text), None
+    while i < n:
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = None
+            elif ch == "\\" and quote == '"':
+                i += 1
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "\\":
+            i += 1
+        elif ch.isspace():
+            break
+        i += 1
+    return min(i, n)
+
+
+def strip_leading_words(text):
+    """去掉命令段前导的 VAR=value 赋值和 shell 保留字。"""
+    text = text.strip()
+    while text:
+        end = scan_word(text, 0)
+        if ASSIGNMENT.match(text) or (text[:end] in SHELL_RESERVED and end < len(text)):
+            text = text[end:].lstrip()
+            continue
+        break
+    return text
+
+
+def tokenize(segment):
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return segment.split()
+
+
+def strip_quoted(segment):
+    """把单引号、双引号包住的内容换成空引号占位；heavy_patterns 只匹配引号外的命令文本。"""
+    out, i, n = [], 0, len(segment)
+    while i < n:
+        ch = segment[i]
+        if ch == "\\":
+            out.append(segment[i:i + 2])
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            j = i + 1
+            while j < n and segment[j] != ch:
+                j += 2 if ch == '"' and segment[j] == "\\" else 1
+            out.append(ch + ch)
+            i = j + 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def shell_invocation(tokens):
+    """识别命令段里的 bash/sh/zsh/dash 调用，也认 env、timeout、docker exec 等前缀之后的 shell。
+
+    返回 ("inline", 脚本字符串)、("stdin", None) 或 None。
+    """
+    start = next((index for index, token in enumerate(tokens) if os.path.basename(token) in SHELLS), None)
+    if start is None:
+        return None
+    inline = False
+    i = start + 1
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "--":
+            i += 1
+            break
+        if token in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+            i += 2
+            continue
+        if len(token) > 1 and token[0] in "-+":
+            if token[0] == "-" and not token.startswith("--") and "c" in token[1:]:
+                inline = True
+            i += 1
+            continue
+        break
+    if inline:
+        return ("inline", tokens[i]) if i < len(tokens) else None
+    return ("stdin", None)
+
+
+def normalize_shell_text(text, home):
+    """去掉引号、展开 $HOME、${HOME} 与单词开头的 ~，合并空白；用于比较包装前缀。"""
+    text = text.replace('"', "").replace("'", "")
+    text = re.sub(r"\$\{HOME\}|\$HOME(?![A-Za-z0-9_])", lambda _: home, text)
+    text = re.sub(r"(^|\s)~(?=/|\s|$)", lambda match: match.group(1) + home, text)
+    return " ".join(text.split())
+
+
+def starts_with_wrapper(segment, wrapper):
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    normalized = normalize_shell_text(segment, home)
+    prefix = normalize_shell_text(wrapper, home)
+    return bool(prefix) and (normalized == prefix or normalized.startswith(prefix + " "))
+
+
+def is_abbreviation(name, full, minimum):
+    return len(name) >= minimum and full.startswith(name)
+
+
+def git_subcommand(tokens):
+    i = 1
+    while i < len(tokens):
+        token = tokens[i]
+        if token in GIT_GLOBAL_WITH_VALUE:
+            i += 2
+        elif token.startswith("-"):
+            i += 1
+        else:
+            return token, tokens[i + 1:]
+    return None
+
+
+def commit_skips_hooks(args):
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token == "--":
+            break
+        if token.startswith("--"):
+            name = token.split("=", 1)[0]
+            if is_abbreviation(name, "--no-verify", len("--no-veri")):
+                return True
+            if "=" not in token and name in COMMIT_LONG_WITH_VALUE:
+                i += 1
+        elif token.startswith("-") and len(token) > 1:
+            for position, flag in enumerate(token[1:], 1):
+                if flag == "n":
+                    return True
+                if flag in COMMIT_SHORT_WITH_VALUE:
+                    if position == len(token) - 1:
+                        i += 1
+                    break
+                if flag in COMMIT_SHORT_OPTIONAL_VALUE:
+                    break
+        i += 1
+    return False
+
+
+def push_flags(args):
+    """返回 (是否跳过钩子, 是否强制推送)。"""
+    no_verify = force = False
+    positional, i, options_done = [], 0, False
+    while i < len(args):
+        token = args[i]
+        if options_done or not token.startswith("-") or token == "-":
+            positional.append(token)
+        elif token == "--":
+            options_done = True
+        elif token.startswith("--"):
+            name = token.split("=", 1)[0]
+            if is_abbreviation(name, "--no-verify", len("--no-veri")):
+                no_verify = True
+            elif name == "--force" or is_abbreviation(name, "--force-with-lease", len("--force-w")):
+                force = True
+            elif "=" not in token and name in PUSH_LONG_WITH_VALUE:
+                i += 1
+        else:
+            for position, flag in enumerate(token[1:], 1):
+                if flag == "f":
+                    force = True
+                if flag in PUSH_SHORT_WITH_VALUE:
+                    if position == len(token) - 1:
+                        i += 1
+                    break
+        i += 1
+    if any(item.startswith("+") for item in positional):
+        force = True
+    return no_verify, force
+
+
+def git_problems(segment, tokens):
+    if not tokens or os.path.basename(tokens[0]) != "git":
+        return []
+    parsed = git_subcommand(tokens)
+    if parsed is None:
+        return []
+    subcommand, args = parsed
+    shown = clip(" ".join(segment.split()), 300)
+    no_verify = force = False
+    if subcommand == "commit":
+        no_verify = commit_skips_hooks(args)
+    elif subcommand == "push":
+        no_verify, force = push_flags(args)
     problems = []
-    for rule in policy.get("deny_commands", []):
-        pattern = re.compile(rule["pattern"])
-        hit = next((segment for segment in segments if pattern.search(segment)), None)
-        if hit:
-            problems.append(f"`{shorten(hit)}`：{rule.get('reason') or '命中项目禁止的命令'}")
-    heavy = policy.get("heavy") or {}
-    if heavy.get("patterns") and not HEAVY_WRAPPER.search(command):
-        for raw in heavy["patterns"]:
-            pattern = re.compile(raw)
-            hit = next((segment for segment in segments if pattern.search(segment)), None)
-            if hit:
-                problems.append(f"`{shorten(hit)}` 是本机重任务，项目规定交给 PR CI。{heavy.get('hint', '')}".rstrip())
-                break
+    if no_verify:
+        problems.append(
+            f"`{shown}` 会跳过 Git 钩子（内置规则：git commit / git push 禁止 --no-verify，git commit 禁止 -n）。"
+            "去掉该选项，按钩子输出修正问题后再提交或推送；钩子本身有误时停下向用户说明。")
+    if force:
+        problems.append(
+            f"`{shown}` 是强制推送（内置规则：禁止 --force、--force-with-lease、-f 及以 + 开头的 refspec）。"
+            "改用普通推送；确需改写远端历史时停下向用户说明，由用户决定并亲自执行。")
     return problems
 
 
-# ---------- 钩子子命令 ----------
+def heavy_problem(policy, segment):
+    command_text = strip_quoted(segment)
+    for source, pattern in policy.get("heavy_patterns", []):
+        if pattern.search(command_text):
+            text = f"`{segment}` 是本机重任务（命中 heavy_patterns：`{source}`）。项目规定重任务交给 PR CI 验证"
+            wrapper = policy.get("heavy_wrapper")
+            if wrapper:
+                return text + f"；用户明确要求本机运行时才改用 `{wrapper} {segment}` 串行执行。"
+            return text + "，本机不运行。"
+    return None
 
 
-def cmd_pre_tool(payload: dict) -> int:
-    tool = str(payload.get("tool_name") or "")
-    tool_input = payload.get("tool_input")
-    tool_input = tool_input if isinstance(tool_input, dict) else {"command": tool_input or ""}
-    cwd = Path(str(payload.get("cwd") or os.getcwd()))
-    session_id = str(payload.get("session_id") or "")
+def command_problems(policy, command, depth=0):
+    """逐段检查命令；heredoc 正文和引号内文字不算命令，shell 的 -c 脚本与标准输入 heredoc 递归检查。"""
+    problems = []
 
-    writes, command = [], ""
-    if tool in WRITE_TOOLS:
-        writes = collect_writes(tool, tool_input, cwd)
-    elif tool in SHELL_TOOLS:
-        raw = tool_input.get("command") or tool_input.get("cmd") or ""
-        command = " ".join(str(part) for part in raw) if isinstance(raw, list) else str(raw)
-        if "*** Begin Patch" in command:
-            writes = collect_writes("apply_patch", {"command": command}, cwd)
+    def add(items):
+        for item in items:
+            if item not in problems:
+                problems.append(item)
 
-    problems, deny_cards, context_cards = [], [], []
-    by_root = {}
-    for op, path, added in writes:
-        root = repo_root(path)
-        if root is not None:
-            by_root.setdefault(root, []).append((op, path, added))
-    for root, items in by_root.items():
-        policy = policy_or_none(root)
-        if not policy:
+    wrapper = policy.get("heavy_wrapper")
+    for text, heredocs in split_segments(command):
+        segment = strip_leading_words(text)
+        if not segment:
             continue
-        added_by_rel, touched = {}, []
-        for op, path, added in items:
-            rel = relative(path, root)
-            if rel is None:
-                continue
-            added_by_rel[rel] = added_by_rel.get(rel, "") + "\n" + added
-            if op != "delete":
-                touched.append(rel)
-        for op, path, _ in items:
-            rel = relative(path, root)
-            if rel is not None and op in ("add", "move"):
-                problems.extend(placement_problems(root, rel, policy, added_by_rel))
-        deny, context = gate_cards(root, touched, policy, session_id)
-        deny_cards.extend(deny)
-        context_cards.extend(context)
+        if wrapper and starts_with_wrapper(segment, wrapper):
+            continue
+        tokens = tokenize(segment)
+        heavy = heavy_problem(policy, segment)
+        add([heavy] if heavy else [])
+        add(git_problems(segment, tokens))
+        shell = shell_invocation(tokens) if depth < MAX_SHELL_DEPTH else None
+        if shell is not None and shell[0] == "inline":
+            add(command_problems(policy, shell[1], depth + 1))
+        elif shell is not None:
+            for body in heredocs:
+                add(command_problems(policy, body, depth + 1))
+    return problems
 
+
+# ---------- pre-tool ----------
+
+
+def compose_deny_reason(problems, gate, is_command):
+    items = problems + ([gate] if gate else [])
+    if gate and len(items) == 1:
+        return gate
+    header = "[agent-guard] 已拒绝：命令没有执行。" if is_command else "[agent-guard] 已拒绝：本次改动没有写入。"
+    if len(items) == 1:
+        body = items[0]
+    else:
+        body = "\n".join(f"{number}. {item}" for number, item in enumerate(items, 1))
+    return f"{header}\n{body}\n\n{COMMAND_FOOTER if is_command else WRITE_FOOTER}"
+
+
+def cmd_pre_tool(payload):
+    cwd = payload_cwd(payload)
+    root = find_git_root(cwd)
+    if root is None:
+        return
+    policy, _ = load_policy(root)
+    if policy is None:
+        return
+    tool = payload.get("tool_name")
+    tool_input = payload.get("tool_input")
+    command = shell_command(tool_input) if tool == "Bash" else ""
+    entries = collect_write_entries(tool, tool_input, command)
+    problems, gate = [], None
+    if entries:
+        problems, gate = write_checks(policy, root, cwd, entries, SessionState(payload.get("session_id")))
     if command:
-        root = repo_root(cwd)
-        policy = policy_or_none(root) if root else None
-        if policy:
-            problems.extend(command_problems(command, policy))
-
-    if problems or deny_cards:
-        lines = []
-        if problems:
-            lines.append("[agent-guard] 已拒绝本次操作，补丁或命令没有执行：")
-            lines.extend(f"{number}. {problem}" for number, problem in enumerate(problems, 1))
-            lines.append("按提示调整后重新提交；不要改用其他工具、命令或拆分写入来绕过。")
-        if deny_cards:
-            if not problems:
-                lines.append("[agent-guard] 补丁尚未应用：核对下列区域规则，符合时重新提交同一补丁，不符合时调整后提交。")
-            lines.extend(deny_cards)
-        print("\n".join(lines), file=sys.stderr)
-        return 2
-    if context_cards:
-        output = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "\n\n".join(context_cards)}}
-        print(json.dumps(output, ensure_ascii=False))
-    return 0
+        for item in command_problems(policy, command):
+            if item not in problems:
+                problems.append(item)
+    if problems or gate:
+        reason = compose_deny_reason(problems, gate, tool == "Bash")
+        emit({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                     "permissionDecisionReason": reason}})
 
 
-def fingerprint(root: Path):
-    """HEAD、状态、相对 HEAD 的差异及未跟踪文件元数据的摘要；用于判断工作区是否有新变化。"""
-    status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], root)
-    if status is None:
-        return None
+# ---------- stop ----------
+
+
+def untracked_paths(status):
+    entries = status.split(b"\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        if len(entry) > 3:
+            code = entry[:2]
+            if code == b"??":
+                yield entry[3:]
+            if b"R" in code or b"C" in code:
+                i += 1  # -z 格式中重命名或复制的原路径单独占一项
+        i += 1
+
+
+def workspace_fingerprint(root):
+    """sha256(HEAD + git status + git diff HEAD + 未跟踪文件 路径:大小:mtime_ns)。"""
     digest = hashlib.sha256()
-    digest.update((git(["rev-parse", "HEAD"], root) or "").encode("utf-8"))
-    digest.update(status.encode("utf-8", "replace"))
-    digest.update(git(["diff", "HEAD", "--no-ext-diff", "--binary"], root, binary=True) or b"")
-    for entry in status.split("\0")[:5000]:
-        if entry.startswith("?? "):
-            try:
-                info = (root / entry[3:]).stat()
-            except OSError:
-                continue
-            digest.update(f"{entry[3:]}:{info.st_size}:{info.st_mtime_ns}".encode("utf-8", "replace"))
+    head = git_text(["rev-parse", "--verify", "-q", "HEAD"], root) or ""
+    digest.update(head.encode("utf-8", "surrogateescape") + b"\0")
+    code, status, err = run_git(["--no-optional-locks", "status", "--porcelain=v1", "-z",
+                                 "--untracked-files=all"], root)
+    if code != 0:
+        raise GuardError("git status 失败：" + err.decode("utf-8", "replace").strip())
+    digest.update(status + b"\0")
+    if head:
+        diffs = [["diff", "HEAD", "--binary", "--no-ext-diff"]]
+    else:  # 还没有提交时 git diff HEAD 不可用，改用暂存区与工作区差异
+        diffs = [["diff", "--cached", "--binary", "--no-ext-diff"], ["diff", "--binary", "--no-ext-diff"]]
+    for args in diffs:
+        _, out, _ = run_git(["--no-optional-locks", *args], root)
+        digest.update(out + b"\0")
+    root_bytes = os.fsencode(root)
+    for path in untracked_paths(status):
+        try:
+            info = os.lstat(os.path.join(root_bytes, path))
+        except OSError:
+            continue
+        digest.update(path + f":{info.st_size}:{info.st_mtime_ns}\0".encode("ascii"))
     return digest.hexdigest()
 
 
-def run_check(check: dict, root: Path):
-    try:
-        proc = subprocess.run(
-            [str(arg) for arg in check["argv"]],
-            cwd=str(root / check.get("cwd", ".")),
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=float(check.get("timeout", 120)),
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(f"[agent-guard] 收尾检查未运行（{exc}），已放行。", file=sys.stderr)
-        return None
-    return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
-
-
-def cmd_stop(payload: dict) -> int:
-    cwd = Path(str(payload.get("cwd") or os.getcwd()))
-    root = repo_root(cwd)
-    if root is None:
-        return 0
-    checks = (policy_or_none(root) or {}).get("stop_checks") or []
-    if not checks:
-        return 0
-    current = fingerprint(root)
-    if current is None:
-        return 0
-    session_id = str(payload.get("session_id") or "")
-    turn = str(payload.get("turn_id") or "")
-    key = str(root)
-    with session_state(session_id) as state:
-        known = {state.get(name, {}).get(key) for name in ("baseline", "passed", "failed")}
-        if current in known:
-            return 0
-        if payload.get("stop_hook_active") and state.get("blocks", {}).get(turn, 0) >= MAX_STOP_BLOCKS_PER_TURN:
-            return 0
-    for check in checks:
-        result = run_check(check, root)
-        if result is None:
-            continue
-        code, output = result
-        if code != 0:
-            with session_state(session_id) as state:
-                state.setdefault("failed", {})[key] = current
-                blocks = state.setdefault("blocks", {})
-                blocks[turn] = blocks.get(turn, 0) + 1
-            tail = "\n".join(output.strip().splitlines()[-OUTPUT_TAIL_LINES:])
-            name = check.get("name") or " ".join(str(arg) for arg in check["argv"])
-            reason = (
-                f"[agent-guard] 收尾检查未通过：{name}（退出码 {code}）。按输出修正本次改动后再结束；"
-                "确属既有问题或超出本任务范围时，在交付说明中写明原因与证据，不要绕过或删除检查。\n"
-                f"--- 输出末尾 ---\n{tail}"
-            )
-            print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
-            return 0
-    with session_state(session_id) as state:
-        state.setdefault("passed", {})[key] = current
-    return 0
-
-
-def lock_files():
-    home = guard_home()
-    return home / "heavy.lock", home / "heavy.json"
-
-
-def describe_holder(info_path: Path) -> str:
-    try:
-        info = json.loads(info_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return "持有者信息不可读"
-    return f"pid {info.get('pid')}，{info.get('command')}，目录 {info.get('cwd')}，开始于 {info.get('started')}"
-
-
-def lock_status() -> str:
-    lock_path, info_path = lock_files()
-    with open(lock_path, "a+") as handle:
+def run_check(argv, root, timeout=CHECK_TIMEOUT):
+    """运行一项收尾检查，返回 (退出码, 合并输出)；超时退出码为 None；无法启动返回 None。"""
+    with tempfile.TemporaryFile() as output:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return "占用中（" + describe_holder(info_path) + "）"
-        fcntl.flock(handle, fcntl.LOCK_UN)
-    return "空闲"
-
-
-def locate(root: Path, main, rel: str) -> str:
-    here = root / rel
-    if here.exists():
-        return str(here)
-    if main is not None and (main / rel).exists():
-        return f"{main / rel}（本工作区没有，位于主检出；写入前核对其分支与状态）"
-    return "未找到"
-
-
-def cmd_session_start(payload: dict) -> int:
-    cwd = Path(str(payload.get("cwd") or os.getcwd()))
-    root = repo_root(cwd)
-    if root is None:
-        return 0
-    warning = None
-    try:
-        policy = load_policy(root)
-    except PolicyError as exc:
-        policy, warning = None, str(exc)
-    if policy is None and warning is None:
-        return 0
-    branch = (git(["branch", "--show-current"], root) or "").strip() or "（detached HEAD）"
-    head = (git(["rev-parse", "--short", "HEAD"], root) or "").strip() or "（无提交）"
-    main = main_checkout(root)
-    lines = ["[agent-guard 会话卡]", f"- 仓库：{root}；分支 {branch}；HEAD {head}"]
-    if main is not None and main != root:
-        lines.append(f"- 当前在 worktree；主检出：{main}")
-    if warning:
-        lines.append(f"- 护栏策略无效，本会话不拦截：{warning}")
-    if policy:
-        for name, rel in (policy.get("paths") or {}).items():
-            lines.append(f"- {name}：{locate(root, main, str(rel))}")
-        lines.append(f"- 本机重任务锁：{lock_status()}")
-        lines.extend(str(item) for item in policy.get("session_card", []))
-        extra = unknown_keys(policy)
-        if extra:
-            lines.append(f"- 策略中有本引擎不认识的键，已忽略：{', '.join(extra)}")
-        if policy.get("stop_checks"):
-            current = fingerprint(root)
-            if current:
-                with session_state(str(payload.get("session_id") or "")) as state:
-                    state.setdefault("baseline", {}).setdefault(str(root), current)
-    print("\n".join(lines))
-    return 0
-
-
-# ---------- 非钩子子命令 ----------
-
-
-def cmd_heavy(argv) -> int:
-    command = argv[argv.index("--") + 1:] if "--" in argv else list(argv)
-    if not command:
-        print("用法：agent_guard.py heavy -- <命令> [参数...]", file=sys.stderr)
-        return 64
-    poll = float(os.environ.get("AGENT_GUARD_POLL", "1"))
-    lock_path, info_path = lock_files()
-    handle = open(lock_path, "a+")
-    try:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(f"[agent-guard] 本机重任务排队中，当前占用：{describe_holder(info_path)}", file=sys.stderr, flush=True)
-            notice = time.monotonic()
-            while True:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    time.sleep(poll)
-                    if time.monotonic() - notice >= 30:
-                        print("[agent-guard] 仍在排队……", file=sys.stderr, flush=True)
-                        notice = time.monotonic()
-        text = " ".join(command)
-        info = {"pid": os.getpid(), "cwd": os.getcwd(), "command": shorten(text, 200), "started": time.strftime("%Y-%m-%d %H:%M:%S")}
-        info_path.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
-        print(f"[agent-guard] 已获得本机重任务锁：{shorten(text, 200)}", file=sys.stderr, flush=True)
-        try:
-            proc = subprocess.run(command[0], shell=True) if len(command) == 1 else subprocess.run(command)
-            return proc.returncode
+            proc = subprocess.Popen(argv, cwd=root, stdin=subprocess.DEVNULL, stdout=output,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
         except OSError as exc:
-            print(f"[agent-guard] 命令无法启动：{exc}", file=sys.stderr)
-            return 127
-        finally:
+            warn(f"收尾检查 `{shlex.join(argv)}` 无法启动（{exc}），视为策略配置问题，已跳过。")
+            return None
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
             try:
-                info_path.unlink()
+                os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
+                proc.kill()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
                 pass
-    finally:
-        fcntl.flock(handle, fcntl.LOCK_UN)
-        handle.close()
+            return None, f"超时 {timeout:g} 秒"
+        output.seek(0)
+        return code, output.read().decode("utf-8", "replace")
 
 
-def cmd_check_policy(argv) -> int:
-    root = Path(argv[0]).resolve() if argv else (repo_root(Path.cwd()) or Path.cwd())
-    try:
-        policy = load_policy(root)
-    except PolicyError as exc:
-        print(f"策略无效：{exc}")
-        return 1
+def failure_signature(argv, code, output):
+    normalized = re.sub(r"[0-9]+", "#", output)
+    data = json.dumps([argv, code, normalized], ensure_ascii=False)
+    return hashlib.sha256(data.encode("utf-8", "replace")).hexdigest()
+
+
+def stop_reason(argv, code, output):
+    status = f"退出码 {code}" if code is not None else "超时"
+    lines = output.splitlines()
+    if len(lines) > OUTPUT_HEAD_LINES:
+        title = f"--- 检查输出（共 {len(lines)} 行，以下为前 {OUTPUT_HEAD_LINES} 行）---"
+    else:
+        title = "--- 检查输出 ---"
+    body = "\n".join(clip(line) for line in lines[:OUTPUT_HEAD_LINES]) or "（无输出）"
+    return (f"[agent-guard] 收尾检查未通过：`{shlex.join(argv)}`（{status}）。按下列输出修正本次改动后再结束；"
+            "确属既有问题或超出本任务范围时，在交付说明中写明原因和证据，不要删改检查或策略来绕过。\n"
+            f"{title}\n{body}")
+
+
+def cmd_stop(payload):
+    root = find_git_root(payload_cwd(payload))
+    if root is None:
+        return
+    policy, _ = load_policy(root)
+    if not policy or not policy.get("stop_checks"):
+        return
+    state = SessionState(payload.get("session_id"))
+    current = workspace_fingerprint(root)
+    with state.locked() as data:
+        if root_state(data, root).get("last_fingerprint") == current:
+            return
+    failure = None
+    for argv in policy["stop_checks"]:
+        result = run_check(argv, root)
+        if result is not None and result[0] != 0:
+            failure = (argv, result[0], result[1])
+            break
+    active = payload.get("stop_hook_active") is True
+    with state.locked() as data:
+        entry = root_state(data, root)
+        entry["last_fingerprint"] = current
+        if failure is None:
+            entry["last_failure"] = None
+            entry["blocks"] = 0
+            return
+        signature = failure_signature(*failure)
+        blocks = entry.get("blocks") if isinstance(entry.get("blocks"), int) else 0
+        if active and signature == entry.get("last_failure"):
+            warn("收尾检查仍以相同结果失败；为防止循环，本次放行。")
+            return
+        if active and blocks >= MAX_STOP_BLOCKS:
+            warn(f"收尾检查已连续阻断 {blocks} 次，达到上限，本次放行。")
+            return
+        entry["blocks"] = blocks + 1 if active else 1
+        entry["last_failure"] = signature
+    emit({"decision": "block", "reason": stop_reason(*failure)})
+
+
+# ---------- session-start ----------
+
+
+def describe_branch(root):
+    name = git_text(["symbolic-ref", "--short", "-q", "HEAD"], root)
+    if name:
+        return name
+    commit = git_text(["rev-parse", "--short", "HEAD"], root) or "未知"
+    return f"（detached HEAD，位于提交 {commit}）"
+
+
+def describe_main_checkout(root):
+    common = git_text(["rev-parse", "--git-common-dir"], root)
+    if not common:
+        return "未知（无法读取 Git 公共目录）"
+    common = os.path.realpath(common if os.path.isabs(common) else os.path.join(root, common))
+    if os.path.basename(common) != ".git":
+        return f"未知（Git 公共目录 {common} 不是 .git 目录）"
+    main = os.path.dirname(common)
+    if main == root:
+        return f"{main}（当前就在主检出）"
+    return f"{main}（当前位于另一个 worktree）"
+
+
+def record_stop_baseline(root, session_id):
+    current = workspace_fingerprint(root)
+    with SessionState(session_id).locked() as data:
+        entry = root_state(data, root)
+        if not entry.get("last_fingerprint"):
+            entry["last_fingerprint"] = current
+
+
+def cmd_session_start(payload):
+    root = find_git_root(payload_cwd(payload))
+    if root is None:
+        return
+    policy, problems = load_policy(root)
     if policy is None:
-        print(f"未找到策略文件：{root / POLICY_PATH}")
-        return 1
-    errors = []
-    for gate in policy.get("area_gates", []):
-        if not (root / gate["card"]).is_file():
-            errors.append(f"区域卡不存在：{gate['card']}")
-    for entry in policy.get("new_dir_requires_index", []):
-        if not (root / entry["index"]).is_file():
-            errors.append(f"索引文件不存在：{entry['index']}")
-    for error in errors:
-        print(error)
-    for key in unknown_keys(policy):
-        print(f"提示：未识别的键 {key}")
-    if errors:
-        return 1
-    summary = [
-        f"区域闸门 {len(policy.get('area_gates', []))}",
-        f"重任务模式 {len((policy.get('heavy') or {}).get('patterns', []))}",
-        f"禁止命令 {len(policy.get('deny_commands', []))}",
-        f"收尾检查 {len(policy.get('stop_checks', []))}",
+        return
+    lines = [
+        "[agent-guard] 会话环境",
+        "- 当前分支：" + describe_branch(root),
+        "- worktree 根目录：" + root,
+        "- 主检出：" + describe_main_checkout(root),
+        "- 本机重任务锁：" + heavy_lock_status(),
     ]
-    print(f"策略有效：{root / POLICY_PATH}（{'，'.join(summary)}）")
-    return 0
+    lines.extend(policy.get("session_notes", []))
+    if problems:
+        lines.append("策略问题：" + "；".join(problems))
+    lines.append(FINAL_REMINDER)
+    if policy.get("stop_checks"):
+        try:
+            record_stop_baseline(root, payload.get("session_id"))
+        except Exception as exc:  # 基线失败不影响会话信息
+            warn(f"无法记录收尾检查基线（{exc}）。")
+    emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "\n".join(lines)}})
 
+
+# ---------- heavy ----------
+
+
+def heavy_paths():
+    directory = os.path.join(os.path.expanduser("~"), ".cache", "agent-guard")
+    return directory, os.path.join(directory, "heavy.lock"), os.path.join(directory, "heavy.json")
+
+
+def try_flock(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def read_holder(info_path):
+    try:
+        with open(info_path, "r", encoding="utf-8") as handle:
+            info = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return info if isinstance(info, dict) else None
+
+
+def describe_holder(info):
+    if not info:
+        return "持有者信息暂不可读"
+    return "pid {}，命令 `{}`，目录 {}，开始于 {}".format(
+        info.get("pid"), info.get("command"), info.get("cwd"), info.get("started"))
+
+
+def heavy_lock_status():
+    _, lock_path, info_path = heavy_paths()
+    if not os.path.exists(lock_path):
+        return "空闲"
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+    except OSError as exc:
+        return f"未知（{exc}）"
+    try:
+        if try_flock(fd):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return "空闲"
+        return "占用中（" + describe_holder(read_holder(info_path)) + "）"
+    except OSError as exc:
+        return f"未知（{exc}）"
+    finally:
+        os.close(fd)
+
+
+class HeavyLock:
+    """`~/.cache/agent-guard/heavy.lock` 上的 flock 互斥锁；持有者信息写在 heavy.json。"""
+
+    def __init__(self, display):
+        directory, self.lock_path, self.info_path = heavy_paths()
+        os.makedirs(directory, exist_ok=True)
+        self.fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            self._acquire()
+            self._write_info(display)
+        except BaseException:
+            os.close(self.fd)
+            raise
+
+    def _acquire(self):
+        if try_flock(self.fd):
+            return
+        holder = read_holder(self.info_path)
+        warn("排队等待，当前持有者：" + describe_holder(holder))
+        last = self._key(holder)
+        while not try_flock(self.fd):
+            time.sleep(HEAVY_POLL_SECONDS)
+            holder = read_holder(self.info_path)
+            if holder and self._key(holder) != last:
+                warn("仍在排队，当前持有者变为：" + describe_holder(holder))
+                last = self._key(holder)
+        warn("已获得本机重任务锁，开始运行。")
+
+    @staticmethod
+    def _key(holder):
+        return (holder.get("pid"), holder.get("started"), holder.get("command")) if holder else None
+
+    def _write_info(self, display):
+        info = {"pid": os.getpid(), "command": display, "cwd": os.getcwd(),
+                "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+        temp = f"{self.info_path}.{os.getpid()}.tmp"
+        with open(temp, "w", encoding="utf-8") as handle:
+            json.dump(info, handle, ensure_ascii=False)
+        os.replace(temp, self.info_path)
+
+    def release(self):
+        try:
+            os.unlink(self.info_path)
+        except OSError:
+            pass
+        os.close(self.fd)
+
+
+class Interrupted(Exception):
+    """heavy 运行期间收到终止信号。"""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def stop_child(child):
+    if child.poll() is not None:
+        return
+    try:
+        child.terminate()
+        child.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+    except OSError:
+        pass
+
+
+def run_foreground(args, use_shell):
+    """前台运行命令并返回退出码；收到 SIGTERM、SIGINT、SIGHUP 时终止子进程后以 128+信号号退出。
+
+    信号处理函数只抛出异常：被打断的 Popen.wait 持有不可重入的内部锁，不能在处理函数里再次等待。
+    """
+
+    def interrupt(signum, _frame):
+        raise Interrupted(signum)
+
+    signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    previous = {sig: signal.signal(sig, interrupt) for sig in signals}
+    child = None
+    try:
+        try:
+            child = subprocess.Popen(args[0] if use_shell else args, shell=use_shell)
+        except OSError as exc:
+            warn(f"命令无法启动：{exc}")
+            return 127 if isinstance(exc, FileNotFoundError) else 126
+        code = child.wait()
+        return 128 - code if code < 0 else code
+    except Interrupted as exc:
+        for sig in signals:  # 收尾期间忽略重复信号
+            signal.signal(sig, signal.SIG_IGN)
+        if child is not None:
+            stop_child(child)
+        warn(f"收到信号 {exc.signum}，已终止子进程。")
+        return 128 + exc.signum
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def cmd_heavy(args):
+    if args and args[0] == "--":
+        args = args[1:]
+    if not args:
+        warn("用法：agent_guard.py heavy -- <命令> [参数...]；只有一个参数且含空白或 shell 元字符时交给 /bin/sh 执行。")
+        return 64
+    use_shell = len(args) == 1 and SHELL_META.search(args[0]) is not None
+    display = args[0] if use_shell else shlex.join(args)
+    lock = None
+    try:
+        lock = HeavyLock(display)
+    except OSError as exc:
+        warn(f"无法使用本机重任务锁（{exc}），不加锁直接运行。")
+    except KeyboardInterrupt:
+        warn("排队时收到中断，命令没有运行。")
+        return 130
+    try:
+        return run_foreground(args, use_shell)
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+# ---------- 入口 ----------
 
 HOOKS = {"session-start": cmd_session_start, "pre-tool": cmd_pre_tool, "stop": cmd_stop}
 
 
-def read_payload() -> dict:
-    raw = sys.stdin.read()
-    if not raw.strip():
-        return {}
-    data = json.loads(raw)
-    return data if isinstance(data, dict) else {}
-
-
-def main(argv=None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] in ("-h", "--help"):
-        print(__doc__)
-        return 0
-    name, rest = argv[0], argv[1:]
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] in ("-h", "--help"):
+        (sys.stdout if args else sys.stderr).write(__doc__)
+        return 0 if args else 64
+    name, rest = args[0], args[1:]
     if name == "heavy":
         return cmd_heavy(rest)
-    if name == "check-policy":
-        return cmd_check_policy(rest)
     handler = HOOKS.get(name)
     if handler is None:
-        print(f"未知子命令：{name}", file=sys.stderr)
+        warn(f"未知子命令：{name}")
         return 64
     try:
-        return handler(read_payload())
-    except Exception as exc:  # 钩子遇到内部异常一律放行，避免阻断正常工作
-        print(f"[agent-guard] 内部错误，已放行：{exc!r}", file=sys.stderr)
-        return 0
+        try:
+            payload = json.loads(sys.stdin.buffer.read())
+        except ValueError as exc:
+            raise GuardError(f"标准输入不是合法 JSON（{exc}）") from exc
+        if not isinstance(payload, dict):
+            raise GuardError("标准输入不是 JSON 对象")
+        handler(payload)
+    except GuardError as exc:
+        warn(f"{exc}；已放行。")
+    except Exception as exc:  # 钩子遇到任何内部异常一律放行，避免阻断正常工作
+        warn(f"内部错误，已放行：{exc!r}")
+    return 0
 
 
 if __name__ == "__main__":
