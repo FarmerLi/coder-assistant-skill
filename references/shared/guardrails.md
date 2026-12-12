@@ -25,13 +25,14 @@
 ```json
 {
   "hooks": {
-    "SessionStart": [{"hooks": [{"type": "command", "command": "python3 \"$HOME/.agents/skills/coder-assistant/scripts/agent_guard.py\" session-start"}]}],
-    "PreToolUse": [{"matcher": "^(apply_patch|Bash|Edit|Write|MultiEdit|NotebookEdit)$", "hooks": [{"type": "command", "command": "python3 \"$HOME/.agents/skills/coder-assistant/scripts/agent_guard.py\" pre-tool"}]}],
-    "Stop": [{"hooks": [{"type": "command", "command": "python3 \"$HOME/.agents/skills/coder-assistant/scripts/agent_guard.py\" stop", "timeout": 300}]}]
+    "SessionStart": [{"hooks": [{"type": "command", "command": "python3 \"$HOME/.agents/skills/coder-assistant/scripts/agent_guard.py\" session-start || true"}]}],
+    "PreToolUse": [{"matcher": "^(apply_patch|Bash|Edit|Write|MultiEdit|NotebookEdit)$", "hooks": [{"type": "command", "command": "python3 \"$HOME/.agents/skills/coder-assistant/scripts/agent_guard.py\" pre-tool || true"}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "python3 \"$HOME/.agents/skills/coder-assistant/scripts/agent_guard.py\" stop || true", "timeout": 300}]}]
   }
 }
 ```
 
+- 命令末尾保留 `|| true`：引擎文件缺失或解释器无法启动时，`python3` 以退出码 2 结束，Codex 与 Claude Code 都把 PreToolUse／Stop 的退出码 2 当作阻断，会拦下所有工具调用。引擎自身总以退出码 0 结束，这个后缀不影响正常拒绝。
 - Codex 只运行已审核并信任的项目钩子（`/hooks` 或应用设置），项目本身也要受信任；钩子定义变化后需要重新审核。
 - Stop 的 `timeout` 不小于“检查项数 × 120 秒”加余量。
 - 重任务包装：`python3 "$HOME/.agents/skills/coder-assistant/scripts/agent_guard.py" heavy -- <命令>`。
