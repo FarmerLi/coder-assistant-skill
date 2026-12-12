@@ -39,12 +39,14 @@
 
 ## 策略字段
 
-`.codex/agent-policy.json` 放在会话 cwd 所在仓库的 git 根目录（worktree 用自己检出的那份）。路径都相对这个根目录，嵌套在其中的独立仓库也按同一相对路径匹配；缺省的键表示该规则不启用；未知键和类型不符的键或单项被忽略并在会话开始时提示；以 `_` 或 `$` 开头的键视为注释。
+`.codex/agent-policy.json` 放在会话 cwd 所在仓库的 git 根目录（worktree 用自己检出的那份）。文件落点按这个根目录的相对路径匹配，也适用于其中的独立仓库；缺省的键表示该规则不启用；未知键和类型不符的键或单项被忽略并在会话开始时提示；以 `_` 或 `$` 开头的键视为注释。
 
 | 字段 | 类型 | 作用 |
 |---|---|---|
 | `version` | 整数 | 固定为 `1` |
 | `session_notes` | 字符串数组 | 会话开始时原样输出的提示行 |
+| `requirements_repo` | 路径字符串 | 会话开始时输出独立需求仓库的实际根目录。相对路径先从当前 worktree 查找，再查主检出。也支持绝对路径。找不到时列出检查过的路径 |
+| `allowed_top_level_dirs` | 目录名数组 | 只允许在名单内的顶层目录新增或移入文件，即使未列出的目录已存在。空数组只允许在仓库根目录新增文件。已有文件的修改不受此规则影响 |
 | `forbidden_dir_names` | 字符串数组 | 新文件路径中任一目录段等于其中的名字时拒绝 |
 | `new_doc_allow` | glob 数组 | 新建 `*.md` 不匹配任一 glob 时拒绝；`**/` 匹配零或多级目录，`*` 不跨目录 |
 | `doc_placement_hint` | 字符串 | 文档落点拒绝时附带的提示 |
@@ -61,6 +63,8 @@
 {
   "version": 1,
   "session_notes": ["运行验证交给 PR CI；本机只跑定向测试与快速检查。"],
+  "requirements_repo": "requirement-document",
+  "allowed_top_level_dirs": [".codex", "backend", "docs", "requirement-document"],
   "forbidden_dir_names": ["utils", "helpers"],
   "new_doc_allow": ["docs/**/*.md", "**/README.md", "**/AGENTS.md"],
   "doc_placement_hint": "说明文档放在 docs/ 对应主题下；过程记录写进 PR。",

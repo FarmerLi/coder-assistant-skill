@@ -214,6 +214,12 @@ def _string(item):
     return item if isinstance(item, str) else None
 
 
+def _directory_name(item):
+    if isinstance(item, str) and item not in ("", ".", "..") and "/" not in item and "\0" not in item:
+        return item
+    return None
+
+
 def _rel_string(item):
     return clean_rel(item) if isinstance(item, str) else None
 
@@ -297,6 +303,8 @@ def _patterns_field(key, value, problems):
 FIELD_VALIDATORS = {
     "version": _version_field,
     "session_notes": _list_field("字符串", _string),
+    "requirements_repo": _text_field,
+    "allowed_top_level_dirs": _list_field("目录名", _directory_name),
     "forbidden_dir_names": _list_field("字符串", _string),
     "new_doc_allow": _list_field("glob 字符串", _rel_string),
     "doc_placement_hint": _text_field,
@@ -460,6 +468,13 @@ def new_file_problems(policy, root, rel, added):
     problems = []
     parts = rel.split("/")
     dirs, name = parts[:-1], parts[-1]
+
+    top_level_dirs = policy.get("allowed_top_level_dirs")
+    if top_level_dirs is not None and dirs and dirs[0] not in top_level_dirs:
+        allowed = quote_list(top_level_dirs) or "无"
+        problems.append(
+            f"新文件 `{rel}` 位于未登记的顶层目录 `{dirs[0]}`（allowed_top_level_dirs：{allowed}）。"
+            "请移到负责该内容的目录。确需扩展顶层目录时，同步目录索引和项目策略。")
 
     forbidden = policy.get("forbidden_dir_names")
     if forbidden:
@@ -1109,17 +1124,34 @@ def describe_branch(root):
     return f"（detached HEAD，位于提交 {commit}）"
 
 
-def describe_main_checkout(root):
+def git_common_directory(root):
     common = git_text(["rev-parse", "--git-common-dir"], root)
+    return os.path.realpath(os.path.join(root, common)) if common else None
+
+
+def main_checkout(root, common):
     if not common:
-        return "未知（无法读取 Git 公共目录）"
-    common = os.path.realpath(common if os.path.isabs(common) else os.path.join(root, common))
+        return None, "未知（无法读取 Git 公共目录）"
     if os.path.basename(common) != ".git":
-        return f"未知（Git 公共目录 {common} 不是 .git 目录）"
+        return None, f"未知（Git 公共目录 {common} 不是 .git 目录）"
     main = os.path.dirname(common)
-    if main == root:
-        return f"{main}（当前就在主检出）"
-    return f"{main}（当前位于另一个 worktree）"
+    location = "当前就在主检出" if main == root else "当前位于另一个 worktree"
+    return main, f"{main}（{location}）"
+
+
+def describe_requirements_repo(path, root, main, project_common):
+    candidates = [os.path.realpath(os.path.join(root, path))]
+    if main and main != root and not os.path.isabs(path):
+        candidates.append(os.path.realpath(os.path.join(main, path)))
+
+    for candidate in dict.fromkeys(candidates):
+        if not os.path.isdir(candidate) or find_git_root(candidate) != candidate:
+            continue
+        common = git_common_directory(candidate)
+        if common and common != project_common:
+            return candidate
+
+    return f"未找到独立 Git 仓库（已检查：{'、'.join(candidates)}）"
 
 
 def record_stop_baseline(root, session_id):
@@ -1137,13 +1169,19 @@ def cmd_session_start(payload):
     policy, problems = load_policy(root)
     if policy is None:
         return
+    common = git_common_directory(root)
+    main, main_description = main_checkout(root, common)
     lines = [
         "[agent-guard] 会话环境",
         "- 当前分支：" + describe_branch(root),
         "- worktree 根目录：" + root,
-        "- 主检出：" + describe_main_checkout(root),
-        "- 本机重任务锁：" + heavy_lock_status(),
+        "- 主检出：" + main_description,
     ]
+    requirements_repo = policy.get("requirements_repo")
+    if requirements_repo:
+        location = describe_requirements_repo(requirements_repo, root, main, common)
+        lines.append("- 需求仓库：" + location)
+    lines.append("- 本机重任务锁：" + heavy_lock_status())
     lines.extend(policy.get("session_notes", []))
     if problems:
         lines.append("策略问题：" + "；".join(problems))

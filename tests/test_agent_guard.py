@@ -266,6 +266,26 @@ class WriteRuleTest(GuardCase):
         self.assertAllowed(self.patch("*** Add File: app/core/model.py", "+M = 1"))
         self.assertAllowed(self.patch("*** Add File: app/core/utils.py", "+U = 1"))
 
+    def test_allowed_top_level_dirs_checks_new_targets(self):
+        self.write_policy({**base_policy(), "allowed_top_level_dirs": ["app"]})
+
+        reason = self.assertDenied(self.patch("*** Add File: unexpected/nested/file.py", "+x"))
+        self.assertIn("allowed_top_level_dirs", reason)
+        self.assertIn("`unexpected`", reason)
+        self.assertDenied(self.pre("Write", {"file_path": "docs/extra.py", "content": "x"}))
+        self.assertDenied(self.patch("*** Update File: app/core/service.py",
+                                     "*** Move to: unexpected/service.py"))
+        self.assertAllowed(self.patch("*** Add File: app/core/extra.py", "+x"))
+        self.assertAllowed(self.patch("*** Add File: root_file.py", "+x"))
+        self.assertAllowed(self.patch("*** Update File: docs/standards/README.md", "+x"))
+
+    def test_allowed_top_level_dirs_is_optional(self):
+        self.assertAllowed(self.patch("*** Add File: arbitrary/file.py", "+x"))
+
+        self.write_policy({**base_policy(), "allowed_top_level_dirs": []})
+        self.assertDenied(self.patch("*** Add File: arbitrary/file.py", "+x"))
+        self.assertAllowed(self.patch("*** Add File: root_file.py", "+x"))
+
     def test_new_doc_allow_and_placement_hint(self):
         reason = self.assertDenied(self.patch("*** Add File: app/core/设计说明.md", "+# 说明"))
         self.assertIn("新文档放到 docs/ 下已有主题或需求仓库。", reason)
@@ -746,6 +766,7 @@ class SessionStartTest(GuardCase):
             self.assertIn(note, lines)
         self.assertEqual(lines[-1], REMINDER)
         self.assertFalse(any(line.startswith("策略问题") for line in lines))
+        self.assertFalse(any(line.startswith("- 需求仓库：") for line in lines))
 
     def test_linked_worktree_points_to_main_checkout(self):
         worktree = self.base / "wt"
@@ -754,6 +775,45 @@ class SessionStartTest(GuardCase):
         self.assertIn("- 当前分支：feat/x", lines)
         self.assertIn(f"- worktree 根目录：{worktree}", lines)
         self.assertIn(f"- 主检出：{self.repo}（当前位于另一个 worktree）", lines)
+
+    def test_requirements_repo_prefers_worktree_then_falls_back_to_main(self):
+        worktree = self.base / "wt"
+        self.git("worktree", "add", "-q", "-b", "feat/requirements", str(worktree))
+        policy = {**base_policy(), "requirements_repo": "requirements"}
+        (worktree / ".codex/agent-policy.json").write_text(json.dumps(policy), encoding="utf-8")
+        main_docs = self.repo / "requirements"
+        self.git("init", "-q", "-b", "main", str(main_docs))
+        worktree_docs = worktree / "requirements"
+        worktree_docs.mkdir()
+
+        context = self.context(self.session_start(cwd=worktree / "app"))
+        self.assertIn(f"- 需求仓库：{main_docs}", context.splitlines())
+
+        self.git("init", "-q", "-b", "main", str(worktree_docs))
+        context = self.context(self.session_start(cwd=worktree / "app"))
+        self.assertIn(f"- 需求仓库：{worktree_docs}", context.splitlines())
+
+    def test_requirements_repo_uses_real_absolute_path(self):
+        docs = self.base / "documents"
+        self.git("init", "-q", "-b", "main", str(docs))
+        link = self.base / "docs-link"
+        link.symlink_to(docs, target_is_directory=True)
+        self.write_policy({**base_policy(), "requirements_repo": str(link)})
+
+        context = self.context(self.session_start())
+        self.assertIn(f"- 需求仓库：{docs}", context.splitlines())
+
+    def test_requirements_repo_reports_missing_or_same_repository(self):
+        other_checkout = self.base / "other"
+        self.git("worktree", "add", "-q", "-b", "feat/same-repository", str(other_checkout))
+        for path in ("missing", "app", ".", str(other_checkout)):
+            with self.subTest(path=path):
+                self.write_policy({**base_policy(), "requirements_repo": path})
+
+                context = self.context(self.session_start())
+                self.assertIn("- 需求仓库：未找到独立 Git 仓库", context)
+                self.assertIn(str((self.repo / path).resolve()), context)
+                self.assertIn(REMINDER, context)
 
     def test_detached_head_is_reported(self):
         self.git("checkout", "-q", "--detach")
