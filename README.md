@@ -8,22 +8,25 @@
 
 ```mermaid
 flowchart LR
-  I["用户请求与项目材料"] --> C["核对输入与执行契约"]
-  C --> A["检查架构与已有能力"]
-  A --> T["测试驱动实现"]
-  T --> R["切片复核与回归"]
-  R --> V["独立检查与最终验收"]
-  V --> D["整合、检查与交付"]
-  R -->|发现缺口| T
-  V -->|确认缺陷| T
+  I["用户请求与项目材料"] --> G["定级 S／M／L"]
+  G -->|S| Q["直接修改＋快速检查"]
+  G -->|M| P["放置与复用说明"]
+  P --> T["定向 RED／GREEN"]
+  T --> K["快速检查与自审"]
+  G -->|L| L["父 Issue 方法：子 PR→父分支→主 PR"]
+  Q --> D["交付卡＋PR"]
+  K --> D
+  L --> D
 ```
 
-主 agent 负责完整目标、接口取舍、协调、整合和最终完成判断；简单任务直接实现，多子项任务由执行者分别完成实现与获授权交付。子 agent 只在确有独立上下文或明确分工收益时加入：
+级别判定、禁止项、M 级流程、独立评审触发器和资源规则只在 [SKILL.md](SKILL.md) 维护，本文件不复述。项目可用[护栏钩子](references/shared/guardrails.md)把其中可确定的部分变成写入前拦截和收尾检查。
+
+S／M 级默认由主 agent 完成；子 agent 只在命中评审触发器、L 级或用户要求时加入：
 
 | 角色 | 使用时机 | 主要结果 |
 |---|---|---|
 | [勘察](references/agents/investigation.md) | 代码陌生、调用链复杂或影响范围不清 | 带位置的架构、复用和测试入口发现 |
-| [独立验证](references/agents/independent-verification.md) | 实质行为变更或复杂改动需要新视角 | 基于原始要求和当前差异的缺陷判断与验收 |
+| [独立验证](references/agents/independent-verification.md) | 命中[独立评审触发器](SKILL.md#独立评审)或用户要求 | 基于原始要求和当前差异的缺陷判断与验收 |
 | [实现（可选）](references/agents/implementation.md) | 同一任务中存在接口清楚、修改范围可分开的独立行为切片 | 完成所分配切片的测试、实现和回归 |
 
 委派使用宿主已有能力；工具不支持时由主 agent 完成，并如实标明独立性限制。
@@ -62,32 +65,21 @@ $coder-assistant 按这个任务和现有架构实现功能，先写测试，优
 
 需要限制范围时，直接写清完成条件、必须兼容的接口、不能改动的边界和希望执行的验证。任务或规则不足时，技能会先查相关材料并补足影响当前实现的关键缺口，不要求先生成完整设计文档。
 
-Issue可管理缺陷、功能、重构、文档和调研。本次任务以Issue作为执行依据时，区分公开反馈与已确认的执行任务，用户明确指定或按项目约定纳入本轮实现后，直接沿用已明确的验收及依赖，不重复要求确认相同条件或派生测试清单；仅澄清关键缺口或实质变化。父 Issue 使用集成分支，子项各自分支并 PR 回父分支，最终以主 PR 统一交付主线；无阻碍且可隔离的子项并发，代码依赖已可用的子项可基于前置 PR 开发，不逐项等待人工验收或合并。主项尚未整体验收时，子项只覆盖自身 AC 及直接受影响契约／回归，主项统一承担整合后的跨项及约定全量验收；不把全量 CI 作为每个子 PR 的开发交付前提。反馈可沿原Issue转为执行任务，小任务保留简短预期与验证步骤即可。同一仓库也可直接交办未建单的任务，沿有效请求或已有来源执行及恢复；项目明确要求关联Issue时按其约定登记。执行入口、拆分及关系选择见[执行契约](references/shared/execution-contract.md#issue用途与执行入口)。
-
-## 执行闭环
-
-1. **核对输入与现状。** 读取仓库指令、用户指定材料和直接相关代码，区分目标、约束、现状与假设；先确认项目认可的任务专属工作区和既有修改，再运行适用测试基线。
-2. **界定本次实现。** 明确结果、范围、验收、依赖和验证方式，拆成可验收的最小行为切片。
-3. **检查架构和复用。** 定位责任、依赖方向和已有能力，选择直接复用、扩展、组合、提取或新建；重要选择保留可定位依据。
-4. **测试驱动实现。** 先运行能证明目标行为缺失的测试，再做满足约束的最小实现，必要时重构并回归。
-5. **按切片复核。** 检查真实差异、范围偏移、重复实现、接口兼容和测试证据；需求变化时停止受影响旧方案并调整。
-6. **验证、整合和交付。** 核对最终差异与验收覆盖，按项目认可的 PR 或本地路径交付，分别报告实现、实际验证、PR／合并、本地同步与清理状态、阻塞和剩余风险。
-
-自动检查、独立代码审查、运行验收及项目规定的人审分别判断。某一项通过不能替代其他必要项，旧提交或修复前的通过结果也不能冒充当前状态。
+Issue 可承载缺陷、功能、重构、文档和调研；用途与执行入口见[执行契约](references/shared/execution-contract.md#issue-用途与执行入口)，父 Issue、子 PR 与依赖 PR 见[父 Issue 执行](references/workflows/parent-issue.md)。
 
 ## 流程归属与进度
 
-技能统一维护执行流程和协作约束；代码仓库提供工程规范、平台／运行配置和工具，需求仓库维护业务要求与验收，具体边界见[内容归属](references/shared/project-context.md#技能与项目的内容归属)。项目引用技能正文，不再复制调度、评审或收尾步骤。
+技能维护执行流程和协作约束；代码仓库提供工程规范、平台／运行配置和工具，需求仓库维护业务要求与验收，边界见[内容归属](references/shared/project-context.md#内容归属)。项目引用技能正文，不复制调度、评审或收尾步骤。
 
-[任务状态与进度](references/workflows/task-progress.md)规定事件同步、父项汇总及耗时说明；[协作分工](references/shared/agent-collaboration.md)规定执行者交付边界和主会话上下文预算。跨项风险在代表性切片形成后先验证，最终稳定候选承担约定全量；验证结束按需停止本任务服务，保留代码与证据。
+状态同步见[任务状态与进度](references/workflows/task-progress.md)，执行者分工见[协作分工](references/shared/agent-collaboration.md)，本机与 CI 的检查分工见[自动检查](references/workflows/automated-checks.md#本机与-ci-分工)。
 
 ## 持续开发
 
 任务工作区、输入基线及已有修改按[工作区与输入](references/shared/workspace-and-baseline.md)核实；追问、调整和中断恢复复用原任务工作区。
 
-任务开始时先选择项目认可的交付路径，见[提交、整合与收尾](references/workflows/delivery-and-closeout.md)。有 PR 政策时完成约定提交、推送和 PR 后报告并等待；没有其他约定时只做本地提交。评审反馈处理以已提交评审通知或明确处理指令为入口，读取实际评论，沿原任务核实、修复、复验并更新 PR，再进入待反馈状态。父任务内部整合遵循子 PR 门槛，主线合并与收尾仅在相应授权和验收条件满足后推进。
+交付路径、PR 后等待、评审反馈和本地回合并见[提交、整合与收尾](references/workflows/delivery-and-closeout.md)。
 
-持续开发优先复用项目已有的任务、文档和交接位置。与 `project-design` 共用项目根目录的英文隐藏文件 `.project-context.json`，仅保存项目、文档、任务、原型源及设计／开发交接入口，按 [JSON 模板](assets/project-context-template.json) 补本次必需项；字段与双向交接见 [项目上下文](references/shared/project-context.md)。需要保存时，可使用[开发交接模板](assets/development-handoff-template.md)，只记录当前目标、改动、最后实际测试、架构和复用决定、阻塞及下一步。业务材料写入目标项目，不写入技能包。
+持续开发优先复用项目已有的任务、文档和交接位置。与 `project-design` 共用项目根目录的英文隐藏文件 `.project-context.json`，仅保存项目、文档、任务、原型源及设计／开发交接入口，按 [JSON 模板](assets/project-context-template.json) 补本次必需项；字段与双向交接见 [项目上下文](references/shared/project-context.md)。需要保存交接时可使用[开发交接模板](assets/development-handoff-template.md)，落点规则见[项目上下文](references/shared/project-context.md#何时保存)。业务材料写入目标项目，不写入技能包。
 
 ## 安装与更新
 
@@ -105,12 +97,12 @@ Issue可管理缺陷、功能、重构、文档和调研。本次任务以Issue�
 
 | 位置 | 职责 |
 |---|---|
-| [SKILL.md](SKILL.md) | 用途、入口、执行流程、共同约束与按需路由 |
+| [SKILL.md](SKILL.md) | 定级、硬约束、M 级流程、评审触发器、资源预算与路由 |
 | `references/agents/` | 勘察、独立验证和实现切片的委派职责 |
-| `references/shared/` | 输入、执行契约、项目上下文、子代理协作及工作区规则 |
-| `references/workflows/` | 架构、复用、TDD、验证、审查和自动检查方法 |
+| `references/shared/` | 输入、执行契约、项目上下文、子代理协作、工作区，以及[护栏](references/shared/guardrails.md)接入与策略格式 |
+| `references/workflows/` | 架构、复用、TDD、验证、审查、自动检查、交付、状态同步与[父 Issue 执行](references/workflows/parent-issue.md) |
 | `assets/` | 可选交接模板与自动检查配置示例 |
-| `scripts/` | 包内引用检查和可选的自动检查执行器 |
+| `scripts/` | 包内引用检查 `check_links.py`、可选自动检查执行器 `run_review_checks.py`、护栏引擎 `agent_guard.py` |
 | `tests/` | 行为判据、隔离夹具和验证记录，不作为安装运行依赖 |
 
 公共规则在对应参考文件中维护，入口只保留概要与路由。不要将后续修复逐条叠加到 `SKILL.md`，也不要复制同一规则到多个文件。
@@ -123,6 +115,8 @@ Issue可管理缺陷、功能、重构、文档和调研。本次任务以Issue�
 python3 scripts/check_links.py .
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```
+
+`test_*.py` 包含护栏引擎测试 `test_agent_guard.py`，覆盖落点、命令、区域闸门、收尾检查防循环和重任务锁；它不证明宿主已加载或批准钩子。
 
 进一步验证自动检查执行器、样例项目和技能行为：
 
