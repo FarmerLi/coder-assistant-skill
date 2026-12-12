@@ -1,4 +1,4 @@
 interface:
   display_name: "编码助手"
   short_description: "按 S/M/L 分级执行编码任务：定向 TDD、放置与复用核对、快速检查和 PR 交付。"
-  default_prompt: "请用 $coder-assistant 先定级（S/M/L）再执行：核对放置与复用，定向 RED/GREEN，运行项目快速检查，命中评审触发器时做一次独立评审，按项目模板填写交付卡并开 PR。"
+  default_prompt: "请用 $coder-assistant 先定级（S/M/L）并写明理由再执行：核对放置与复用，定向 RED/GREEN，本机只跑项目快速检查、重任务交 CI，命中评审触发器时做一次独立评审，填写 PR 交付卡并开 PR，读取一次 CI 状态后报告。"

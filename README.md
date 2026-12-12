@@ -19,20 +19,14 @@ flowchart LR
   L --> D
 ```
 
-| 级别 | 适用 | 做法 |
-|---|---|---|
-| S | 文档、配置、样式、单点修复，行为与契约不变 | 直接修改，运行快速检查，开 PR |
-| M（默认） | 普通行为变更、缺陷修复、局部重构 | 定向 RED／GREEN、快速检查、自审、交付卡、开 PR；默认不起子代理 |
-| L | 显式父 Issue、多子项或跨仓库 | 父集成分支承接子 PR，主 PR 交付主线；按依赖与写入隔离委派 |
+级别判定、禁止项、M 级流程、独立评审触发器和资源规则只在 [SKILL.md](SKILL.md) 维护，本文件不复述。项目可用[护栏钩子](references/shared/guardrails.md)把其中可确定的部分变成写入前拦截和收尾检查。
 
-硬约束对所有级别生效：不先改行为再补测试、不把未运行的检查写成通过、不顺手重构、不绕过边界检查、不在约定位置外新建目录或文档、不在本机运行交给 CI 的重任务、不轮询 CI。项目可用[护栏钩子](references/shared/guardrails.md)把其中可确定的部分变成写入前拦截和收尾检查。
-
-子 agent 只在确有独立上下文或明确分工收益时加入：
+S／M 级默认由主 agent 完成；子 agent 只在命中评审触发器、L 级或用户要求时加入：
 
 | 角色 | 使用时机 | 主要结果 |
 |---|---|---|
 | [勘察](references/agents/investigation.md) | 代码陌生、调用链复杂或影响范围不清 | 带位置的架构、复用和测试入口发现 |
-| [独立验证](references/agents/independent-verification.md) | 命中独立评审触发器（权限、迁移、公共契约、共享包、CI／部署、并发事务）或用户要求 | 基于原始要求和当前差异的缺陷判断与验收 |
+| [独立验证](references/agents/independent-verification.md) | 命中[独立评审触发器](SKILL.md#独立评审)或用户要求 | 基于原始要求和当前差异的缺陷判断与验收 |
 | [实现（可选）](references/agents/implementation.md) | 同一任务中存在接口清楚、修改范围可分开的独立行为切片 | 完成所分配切片的测试、实现和回归 |
 
 委派使用宿主已有能力；工具不支持时由主 agent 完成，并如实标明独立性限制。
@@ -71,33 +65,21 @@ $coder-assistant 按这个任务和现有架构实现功能，先写测试，优
 
 需要限制范围时，直接写清完成条件、必须兼容的接口、不能改动的边界和希望执行的验证。任务或规则不足时，技能会先查相关材料并补足影响当前实现的关键缺口，不要求先生成完整设计文档。
 
-Issue可管理缺陷、功能、重构、文档和调研。本次任务以Issue作为执行依据时，用户明确指定或按项目约定纳入本轮实现后，直接沿用已明确的验收及依赖，不重复要求确认；仅澄清关键缺口或实质变化。同一仓库也可直接交办未建单的任务。执行入口见[执行契约](references/shared/execution-contract.md#issue用途与执行入口)；父 Issue、子 PR 与依赖 PR 见[父 Issue 执行](references/workflows/parent-issue.md)。
-
-## M 级默认流程
-
-1. **读最小集合。** 确认任务分支与既有修改，读请求、验收、受影响的规范章节和直接相关代码。
-2. **定放置与复用。** 写 1～3 行「改哪些目录／层、复用什么、为何新建」。
-3. **RED。** 运行能证明目标行为缺失的定向测试。
-4. **GREEN。** 最小实现，运行同一用例和直接相关回归。
-5. **快速检查。** 运行项目声明的本机快速检查；全量、构建与浏览器检查交给 PR CI。
-6. **自审。** 核对范围、放置、重复实现、测试区分能力、需同步的契约与未验证项。
-7. **交付。** 按项目模板填交付卡，提交并创建或更新 PR，读取一次 CI 状态后报告。
-
-自动检查、独立代码审查、运行验收及项目规定的人审分别判断。某一项通过不能替代其他必要项，旧提交或修复前的通过结果也不能冒充当前状态。
+Issue 可承载缺陷、功能、重构、文档和调研；用途与执行入口见[执行契约](references/shared/execution-contract.md#issue-用途与执行入口)，父 Issue、子 PR 与依赖 PR 见[父 Issue 执行](references/workflows/parent-issue.md)。
 
 ## 流程归属与进度
 
-技能统一维护执行流程和协作约束；代码仓库提供工程规范、平台／运行配置和工具，需求仓库维护业务要求与验收，具体边界见[内容归属](references/shared/project-context.md#技能与项目的内容归属)。项目引用技能正文，不再复制调度、评审或收尾步骤。
+技能维护执行流程和协作约束；代码仓库提供工程规范、平台／运行配置和工具，需求仓库维护业务要求与验收，边界见[内容归属](references/shared/project-context.md#内容归属)。项目引用技能正文，不复制调度、评审或收尾步骤。
 
-[任务状态与进度](references/workflows/task-progress.md)规定状态同步：S／M 只在开始实现和 PR 待评审两处写入，L 级按事件同步并维护父项汇总。[协作分工](references/shared/agent-collaboration.md)规定执行者交付边界和主会话上下文预算；本机与 CI 的检查分工及资源预算见[自动检查](references/workflows/automated-checks.md#本机与-ci-分工)。
+状态同步见[任务状态与进度](references/workflows/task-progress.md)，执行者分工见[协作分工](references/shared/agent-collaboration.md)，本机与 CI 的检查分工见[自动检查](references/workflows/automated-checks.md#本机与-ci-分工)。
 
 ## 持续开发
 
 任务工作区、输入基线及已有修改按[工作区与输入](references/shared/workspace-and-baseline.md)核实；追问、调整和中断恢复复用原任务工作区。
 
-任务开始时先选择项目认可的交付路径，见[提交、整合与收尾](references/workflows/delivery-and-closeout.md)。有 PR 政策时完成约定提交、推送和 PR 后报告并等待；没有其他约定时只做本地提交。评审反馈处理以已提交评审通知或明确处理指令为入口，读取实际评论，沿原任务核实、修复、复验并更新 PR，再进入待反馈状态。父任务内部整合遵循子 PR 门槛，主线合并与收尾仅在相应授权和验收条件满足后推进。
+交付路径、PR 后等待、评审反馈和本地回合并见[提交、整合与收尾](references/workflows/delivery-and-closeout.md)。
 
-持续开发优先复用项目已有的任务、文档和交接位置。与 `project-design` 共用项目根目录的英文隐藏文件 `.project-context.json`，仅保存项目、文档、任务、原型源及设计／开发交接入口，按 [JSON 模板](assets/project-context-template.json) 补本次必需项；字段与双向交接见 [项目上下文](references/shared/project-context.md)。需要保存时，可使用[开发交接模板](assets/development-handoff-template.md)，只记录当前目标、改动、最后实际测试、架构和复用决定、阻塞及下一步。业务材料写入目标项目，不写入技能包。
+持续开发优先复用项目已有的任务、文档和交接位置。与 `project-design` 共用项目根目录的英文隐藏文件 `.project-context.json`，仅保存项目、文档、任务、原型源及设计／开发交接入口，按 [JSON 模板](assets/project-context-template.json) 补本次必需项；字段与双向交接见 [项目上下文](references/shared/project-context.md)。需要保存交接时可使用[开发交接模板](assets/development-handoff-template.md)，落点规则见[项目上下文](references/shared/project-context.md#何时保存)。业务材料写入目标项目，不写入技能包。
 
 ## 安装与更新
 
@@ -117,10 +99,10 @@ Issue可管理缺陷、功能、重构、文档和调研。本次任务以Issue�
 |---|---|
 | [SKILL.md](SKILL.md) | 定级、硬约束、M 级流程、评审触发器、资源预算与路由 |
 | `references/agents/` | 勘察、独立验证和实现切片的委派职责 |
-| `references/shared/` | 输入、执行契约、项目上下文、子代理协作、工作区与护栏规则 |
-| `references/workflows/` | 架构、复用、TDD、验证、审查、自动检查、交付与父 Issue 方法 |
+| `references/shared/` | 输入、执行契约、项目上下文、子代理协作、工作区，以及[护栏](references/shared/guardrails.md)接入与策略格式 |
+| `references/workflows/` | 架构、复用、TDD、验证、审查、自动检查、交付、状态同步与[父 Issue 执行](references/workflows/parent-issue.md) |
 | `assets/` | 可选交接模板与自动检查配置示例 |
-| `scripts/` | 包内引用检查、可选的自动检查执行器和护栏引擎 |
+| `scripts/` | 包内引用检查 `check_links.py`、可选自动检查执行器 `run_review_checks.py`、护栏引擎 `agent_guard.py` |
 | `tests/` | 行为判据、隔离夹具和验证记录，不作为安装运行依赖 |
 
 公共规则在对应参考文件中维护，入口只保留概要与路由。不要将后续修复逐条叠加到 `SKILL.md`，也不要复制同一规则到多个文件。
