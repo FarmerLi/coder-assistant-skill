@@ -15,7 +15,7 @@ description: 功能开发、缺陷修复、重构、继续开发时使用：按 
 |---|---|---|
 | S | 文档、配置、样式或单点修复，且行为与契约不变 | 直接改，跑项目快速检查，开 PR |
 | M（默认） | 普通行为变更或缺陷 | 按下方 M 级流程：定向测试 RED/GREEN，自审，开 PR |
-| L | 只在显式父 Issue、多子项或跨仓库时 | 读[父 Issue 执行](references/workflows/parent-issue.md) |
+| L | 只在显式父 Issue、多子项或跨仓库时 | 读[父 Issue 执行](references/workflows/parent-issue.md)。采用集中 CI 时，子 PR 默认不跑远端 CI，全部整合后再开主 PR |
 
 - S 和 M 由主 agent 直接实现，不起子代理。
 - 用户只要分析、讲解或评审时，只交付对应结果，不改代码。
