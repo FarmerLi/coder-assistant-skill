@@ -579,6 +579,25 @@ class StopTest(GuardCase):
     def bad(self, name):
         (self.repo / f"bad-{name}.txt").write_text(name, encoding="utf-8")
 
+    def test_closeout_checked_even_when_clean_and_only_for_own_session(self):
+        policy = base_policy()
+        policy["closeout_checks"] = [[sys.executable, "-c",
+            "import sys; print('pending'); sys.exit(2 if sys.argv[1] == 's1' else 0)"]]
+        self.write_policy(policy)
+        self.context(self.session_start())
+        self.assertPassed(self.stop(session="other"))
+        self.assertIn("pending", self.assertBlocked(self.stop()))
+        self.assertPassed(self.stop(active=True))
+        self.assertEqual(self.runs(), 0)
+
+    def test_closeout_does_not_hide_failed_fast_check(self):
+        policy = base_policy()
+        policy["closeout_checks"] = [[sys.executable, "-c", "pass"]]
+        policy["stop_checks"] = [[sys.executable, "tools/check.py", str(self.marker)]]
+        self.write_policy(policy)
+        self.bad("a")
+        self.assertIn("tools/check.py", self.assertBlocked(self.stop()))
+
     def test_unchanged_workspace_does_not_run_checks(self):
         self.context(self.session_start())
         self.assertPassed(self.stop())

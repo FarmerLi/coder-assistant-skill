@@ -57,7 +57,7 @@ description: 功能开发、缺陷修复、重构、继续开发时使用：按 
 
 PR 交付卡：目标与关联（Issue 或请求）及级别；改动摘要与放置／复用决定；本机已运行的命令与结果；交 CI 或待验证项及原因；自审结论与处置；风险、未验证影响和后续项。
 
-采用任务平台时只写两次状态：开始实现标进行中，开 PR 后标待评审，见[任务状态](references/workflows/task-progress.md)。评审反馈、合并与收尾按[交付规则](references/workflows/delivery-and-closeout.md)。
+采用任务平台时按[任务状态](references/workflows/task-progress.md)同步开始、待评审和完成。评审反馈、合并与收尾按[交付规则](references/workflows/delivery-and-closeout.md)。项目约定合并包含常规收尾时，按用户指令一次授权的范围执行，明确保留或暂停优先。主 agent 在合并后继续逐项处理并回读 PR、Issue、看板、主线、进程、工作区和分支。单项受阻时完成其余独立事项，报告保留理由和恢复入口。
 
 ## 独立评审
 

@@ -55,6 +55,7 @@
 | `require_cjk_name` | `[{under, except}]` | `under` 下的新文件名不含中文且不匹配 `except`（文件名 glob，可省略）时拒绝 |
 | `heavy_patterns` | 正则数组 | Bash 命令段（不含引号内文本和 heredoc 正文）命中、且该段不以 `heavy_wrapper` 开头时拒绝；`sh -c` 等内联脚本拆开逐段检查 |
 | `heavy_wrapper` | 字符串 | 串行包装前缀；比较前展开 `$HOME` 与 `~`、去掉引号 |
+| `closeout_checks` | argv 数组的数组 | 每次 Stop 追加当前会话 ID 作为末尾参数并运行项目只读检查，工作区未变也运行。仅检查本会话已进入收尾且尚可执行的事项，缺少会话 ID 时跳过。沿用 Stop 防循环限制，禁止在 Hook 内删除资源 |
 | `stop_checks` | argv 数组的数组 | 结束前依次运行的快速检查，每项超时 120 秒 |
 
 示例：
@@ -81,7 +82,7 @@
 
 - 写入检查覆盖 Codex 的 `apply_patch`（解析 `*** Add File`、`Update File`、`Delete File`、`Move to`）、Claude Code 的 `Edit`／`Write`／`MultiEdit`／`NotebookEdit`，以及 Bash 中内嵌的补丁。落点类规则只检查新建的文件；区域闸门对新建、修改和删除都生效。
 - 内置命令规则（策略存在即生效）：拒绝带 `--no-verify`（含 `git commit -n`）的提交或推送；拒绝带 `--force`、`-f`、`--force-with-lease` 或 `+refspec` 的推送。
-- Stop：工作区指纹（HEAD、状态、差异与未跟踪文件）与上次检查或会话开始时相同就不运行；检查失败时阻断并附输出前 40 行。已处于 Stop 续跑（`stop_hook_active`）且失败与上次相同，或续跑中连续阻断达 3 次时放行，防止死循环。
+- Stop：工作区指纹（HEAD、状态、差异与未跟踪文件）与上次检查或会话开始时相同就跳过 `stop_checks`。适用的快速检查通过后运行 `closeout_checks`，前一项失败时当次短路。检查失败时阻断并附输出前 40 行。已处于 Stop 续跑（`stop_hook_active`）且失败与上次相同，或续跑中连续阻断达 3 次时放行，防止死循环。
 - `heavy`：用全局锁 `~/.cache/agent-guard/heavy.lock` 串行运行，排队时打印锁的持有者，返回命令的退出码。会话状态保存在 `$TMPDIR/agent-guard/<session_id>/`。
 - 输出协议：拒绝工具调用用 `hookSpecificOutput.permissionDecision: "deny"`，Stop 阻断用 `{"decision": "block", "reason": …}`，会话信息用 `additionalContext`；Codex 与 Claude Code 通用。
 - 护栏只拦截能确定识别的情形，不是完整的权限边界。规则本身仍以本技能和项目规范为准。

@@ -313,6 +313,7 @@ FIELD_VALIDATORS = {
     "require_cjk_name": _list_field("含字符串 under 和可选字符串数组 except 的对象", _cjk_rule),
     "heavy_patterns": _patterns_field,
     "heavy_wrapper": _text_field,
+    "closeout_checks": _list_field("只读收尾检查 argv", _argv),
     "stop_checks": _list_field("非空字符串数组（argv）", _argv),
 }
 
@@ -1079,15 +1080,24 @@ def cmd_stop(payload):
     if root is None:
         return
     policy, _ = load_policy(root)
-    if not policy or not policy.get("stop_checks"):
+    if not policy:
         return
-    state = SessionState(payload.get("session_id"))
-    current = workspace_fingerprint(root)
-    with state.locked() as data:
-        if root_state(data, root).get("last_fingerprint") == current:
-            return
+    session = payload.get("session_id")
+    state = SessionState(session)
+    checks = []
+    # 合并和清理可能只改变 Git 元数据，工作区指纹不代表收尾进度。
+    if isinstance(session, str) and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", session):
+        checks = [argv + [session] for argv in policy.get("closeout_checks", [])]
+    current = None
+    if policy.get("stop_checks"):
+        current = workspace_fingerprint(root)
+        with state.locked() as data:
+            if root_state(data, root).get("last_fingerprint") != current:
+                checks = policy["stop_checks"] + checks
+    if not checks:
+        return
     failure = None
-    for argv in policy["stop_checks"]:
+    for argv in checks:
         result = run_check(argv, root)
         if result is not None and result[0] != 0:
             failure = (argv, result[0], result[1])
