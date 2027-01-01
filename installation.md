@@ -98,6 +98,8 @@ Release 接口返回 404 可判断为没有最新正式 Release；网络失败�
 
 ## 安装校验
 
+本版本安装时，确认暂存目录和安装目录中的 [Issue 规范](references/shared/issue-standard.md) 可读。
+
 默认校验聚焦“包可安装、入口可读、来源可追溯”：
 
 - 暂存目录和最终位置直接包含可读取的 `SKILL.md`，front matter 中 `name` 为 `coder-assistant`。
