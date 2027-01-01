@@ -8,7 +8,8 @@
 
 ```mermaid
 flowchart LR
-  I["用户请求与项目材料"] --> G["定级 S／M／L"]
+  I["用户请求与项目材料"] -->|仅处理 Issue| A["按请求建单、拆分或核对验收"]
+  I -->|编码| G["定级 S／M／L"]
   G -->|S| Q["直接修改＋快速检查"]
   G -->|M| P["放置与复用说明"]
   P --> T["定向 RED／GREEN"]
@@ -33,6 +34,7 @@ S／M 级默认由主 agent 完成；子 agent 只在命中评审触发器、L �
 
 ## 适用场景
 
+- 从明确需求起草、创建和拆分 Issue，或核对已有任务是否达到验收条件。
 - 根据现有接口、代码和验收要求实现一个新功能。
 - 先用回归测试复现缺陷，再定位并修复问题。
 - 在保持行为的前提下整理重复逻辑、职责边界或模块结构。
@@ -65,7 +67,7 @@ $coder-assistant 按这个任务和现有架构实现功能，先写测试，优
 
 需要限制范围时，直接写清完成条件、必须兼容的接口、不能改动的边界和希望执行的验证。任务或规则不足时，技能会先查相关材料并补足影响当前实现的关键缺口，不要求先生成完整设计文档。
 
-Issue 可承载缺陷、功能、重构、文档和调研；用途与执行入口见[执行契约](references/shared/execution-contract.md#issue-用途与执行入口)，父 Issue、子 PR 与依赖 PR 见[父 Issue 执行](references/workflows/parent-issue.md)。
+Issue 创建、拆分、开工和验收以 [Issue 规范](references/shared/issue-standard.md) 为准。执行入口与范围控制见[执行契约](references/shared/execution-contract.md#issue-用途与执行入口)，父 Issue、子 PR 与依赖 PR 见[父 Issue 执行](references/workflows/parent-issue.md)。
 
 ## 流程归属与进度
 
@@ -108,6 +110,8 @@ Issue 可承载缺陷、功能、重构、文档和调研；用途与执行入�
 公共规则在对应参考文件中维护，入口只保留概要与路由。不要将后续修复逐条叠加到 `SKILL.md`，也不要复制同一规则到多个文件。
 
 ## 维护与验证
+
+[Issue 规范](references/shared/issue-standard.md)及正式任务处理全部归本技能。可直接根据用户要求工作，也可接收已有需求、故事与业务验收设计。无需安装其他技能。
 
 维护改动至少检查技能格式、入口元数据、Markdown 引用及受影响行为：
 
